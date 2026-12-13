@@ -143,6 +143,26 @@ void DocumentSession::finishDocumentLoad()
     if (settings.autoRecalc) {
         recalculateAll();
     }
+    reportConvertedFormulas();
+}
+
+// A file of version 1 held its formulas in single cells. Opening it turned
+// them into the values they last computed (doc 03 section 9); the note the
+// migration left is shown once and dropped.
+void DocumentSession::reportConvertedFormulas()
+{
+    static constexpr const char* kNote = "migrated_cell_formulas";
+    const std::string count = model_.meta(kNote);
+    if (count.empty()) {
+        return;
+    }
+    std::vector<core::DocumentChangeEvent> events;
+    sink_ = &events;
+    model_.setMeta(kNote, "");
+    sink_ = &sliceEvents_;
+    static_cast<void>(persistAndAnnounce(events));
+    emit messageRaised(QString::fromStdString(
+        "文稿已从旧版格式升级：原来的 " + count + " 个单格公式已转换为静态数值，不再自动计算；需要计算的列请设置列公式。"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,7 +452,7 @@ void DocumentSession::refreshQueryTable(core::EntityId queryTableId)
         return;
     }
     sink_ = &sliceEvents_;
-    static_cast<void>(formulas_->recalc({formula::queryTableNode(queryTableId)}));
+    static_cast<void>(formulas_->recalc({formula::queryTableNodeKey(queryTableId)}));
     static_cast<void>(persistAndAnnounce(sliceEvents_));
 }
 

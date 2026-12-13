@@ -1,6 +1,7 @@
 #include "ui/canvas/FormulaPopupEditor.h"
 
 #include "app/DocumentSession.h"
+#include "core/util/ColumnLabel.h"
 #include "core/value/ValueFormatter.h"
 #include "formula/FormulaEngine.h"
 #include "ui/Theme.h"
@@ -9,6 +10,7 @@
 #include <QEvent>
 #include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -35,8 +37,11 @@ namespace {
 constexpr int kPreviewDelayMs = 160;
 constexpr int kMinWidth = 520;
 constexpr int kPanelHeight = 176;
-constexpr int kCompletionRows = 9;
+constexpr int kExpandedHeight = 340;
+constexpr int kCompletionRows = 12;
 constexpr int kCompletionRowHeight = 28;
+// The menu arrow at the right of a pill is this wide.
+constexpr int kPillArrowWidth = 13;
 
 // What "." offers in a formula: the methods of ranges and arrays.
 const char* const kRangeMethods[]{
@@ -55,11 +60,17 @@ const char* const kKeywords[]{
 const char* const kFunctionKind = "[函数]";
 const char* const kMethodKind = "[方法]";
 const char* const kTableKind = "[表格]";
+// The columns of the table: the value in the row being computed, and so many
+// data rows above or below it.
+const char* const kColumnKind = "[列]";
+const char* const kColumnUpKind = "[列 · 上一行]";
+const char* const kColumnDownKind = "[列 · 下一行]";
 
-// The word being typed, at the end of a line.
+// The word being typed, at the end of a line. Column titles may be Chinese,
+// which counts as part of a word here.
 const QRegularExpression& trailingWord()
 {
-    static const QRegularExpression pattern("(?:[A-Za-z_$][A-Za-z0-9_$]*)$");
+    static const QRegularExpression pattern("(?:[A-Za-z_$\\x{2E80}-\\x{9FFF}][A-Za-z0-9_$\\x{2E80}-\\x{9FFF}]*)$");
     return pattern;
 }
 
@@ -91,6 +102,21 @@ QColor referenceColor(int slot)
 {
     const QVector<QColor>& colors = theme().referenceColors;
     return colors[static_cast<std::size_t>(slot) % static_cast<std::size_t>(colors.size())];
+}
+
+// A value the way the status strip spells it: under the automatic format, raw
+// for JSON; *empty* for a blank one, which is what an offset past the first or
+// last data row reads.
+QString shownValue(const core::CellValue& value, const QString& empty, const std::string& defaultCurrency)
+{
+    if (value.isEmpty()) {
+        return empty;
+    }
+    if (value.type() == core::CellValueType::Json) {
+        return QString::fromStdString(value.text());
+    }
+    const core::FormatContext context{0, defaultCurrency};
+    return QString::fromStdString(core::ValueFormatter::text(value, core::CellFormat{}, context));
 }
 
 } // namespace
@@ -221,13 +247,15 @@ protected:
 
         // The pills: a translucent rounded film in the reference's colour
         // over its text, so the text stays readable and canvas and editor
-        // agree on the colour.
+        // agree on the colour. A reference with a menu carries an arrow.
         const std::vector<PillRect> pills = owner_->pillRectangles();
         if (pills.empty()) {
             return;
         }
         QPainter painter(viewport());
         painter.setRenderHint(QPainter::Antialiasing);
+        QFont arrowFont = painter.font();
+        arrowFont.setPixelSize(std::max(7, arrowFont.pixelSize() - 3));
         for (const PillRect& pill : pills) {
             QColor fill = pill.color;
             fill.setAlpha(pill.active ? 72 : 42);
@@ -236,6 +264,13 @@ protected:
             painter.setPen(QPen(line, pill.active ? 2.0 : 1.0));
             painter.setBrush(fill);
             painter.drawRoundedRect(pill.rect.adjusted(-3, 1, 3, -1), 5, 5);
+            if (pill.menu && pill.arrowHere) {
+                painter.setFont(arrowFont);
+                painter.setPen(QPen(line, 1.0));
+                painter.drawText(QRect(pill.rect.right() - kPillArrowWidth, pill.rect.top(), kPillArrowWidth,
+                                pill.rect.height()),
+                    Qt::AlignCenter, QString::fromUtf8("▾"));
+            }
         }
     }
 
@@ -285,14 +320,22 @@ protected:
 
     void mousePressEvent(QMouseEvent* event) override
     {
-        const int slot = owner_->referenceAt(cursorForPosition(event->pos()).position());
+        const QPoint point = event->pos();
+        const int arrowSlot = owner_->pillMenuAt(point);
+        const int slot = owner_->referenceAt(cursorForPosition(point).position());
         QTextEdit::mousePressEvent(event);
+        // The arrow of a pill opens its menu; a click on a pill makes it the
+        // reference the next pick on the canvas replaces, and the right
+        // button asks for its menu too.
+        if (arrowSlot >= 0) {
+            owner_->setActiveSlot(arrowSlot);
+            owner_->showPillMenu(arrowSlot);
+            return;
+        }
         if (slot >= 0) {
-            // A click on a pill: the next pick on the canvas replaces it.
-            // The right button asks how to lock it.
             owner_->setActiveSlot(slot);
             if (event->button() == Qt::RightButton) {
-                owner_->showLockMenu(slot);
+                owner_->showPillMenu(slot);
             }
         }
     }
@@ -318,12 +361,16 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
         "#formulaHeader { background: #F7F8FA; border-bottom: 1px solid #E6E9EF;"
         " border-top-left-radius: 10px; border-top-right-radius: 10px; }"
         "#formulaMark { color: #2F7CF6; background: #E4ECFB; border-radius: 9px; padding: 1px 8px; font-style: italic; }"
+        "#formulaTitle { color: #1D2433; }"
         "#formulaCode { background: #FFFFFF; border: none; }"
         "#formulaStatus { color: #6B7280; border-top: 1px solid #EFF1F4; padding: 3px 10px; }"
         "#formulaAccept { background: #34C759; color: #FFFFFF; border: none; border-radius: 10px; width: 20px; height: 20px;"
         " font-weight: bold; }"
         "#formulaCancel { background: #FF3B30; color: #FFFFFF; border: none; border-radius: 10px; width: 20px; height: 20px;"
-        " font-weight: bold; }");
+        " font-weight: bold; }"
+        "#formulaClear, #formulaToggle { color: #6B7280; background: transparent; border: none; padding: 0 6px; }"
+        "#formulaClear:hover, #formulaToggle:hover { color: #2F7CF6; }"
+        "#formulaClear:disabled { color: #C4C9D2; }");
     auto* shadow = new QGraphicsDropShadowEffect(this);
     shadow->setBlurRadius(static_cast<int>(theme().cardShadowBlur));
     shadow->setOffset(0, static_cast<int>(theme().cardShadowOffset));
@@ -334,17 +381,31 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
     layout->setContentsMargins(1, 1, 1, 1);
     layout->setSpacing(0);
 
-    // The bar that can be dragged: the mark, free space, ✕ and ✓.
+    // The bar that can be dragged: the mark and the column, free space, then
+    // "清除公式", the expand/collapse button, ✕ and ✓.
     header_ = new QWidget(this);
     header_->setObjectName("formulaHeader");
     header_->setFixedHeight(30);
     header_->installEventFilter(this);
     auto* headerLayout = new QHBoxLayout(header_);
     headerLayout->setContentsMargins(10, 0, 8, 0);
+    headerLayout->setSpacing(6);
     auto* mark = new QLabel("fx", header_);
     mark->setObjectName("formulaMark");
     headerLayout->addWidget(mark);
-    headerLayout->addStretch(1);
+    title_ = new QLabel(header_);
+    title_->setObjectName("formulaTitle");
+    headerLayout->addWidget(title_, 1);
+    clearButton_ = new QToolButton(header_);
+    clearButton_->setObjectName("formulaClear");
+    clearButton_->setText(QString::fromUtf8("清除公式"));
+    clearButton_->setCursor(Qt::ArrowCursor);
+    clearButton_->setToolTip("把这一列转回普通数据列");
+    headerLayout->addWidget(clearButton_);
+    toggleButton_ = new QToolButton(header_);
+    toggleButton_->setObjectName("formulaToggle");
+    toggleButton_->setCursor(Qt::ArrowCursor);
+    headerLayout->addWidget(toggleButton_);
     auto* cancel = new QToolButton(header_);
     cancel->setObjectName("formulaCancel");
     cancel->setText(QString::fromUtf8("✕"));
@@ -402,8 +463,11 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
     connect(code_, &QTextEdit::cursorPositionChanged, this, &FormulaPopupEditor::updateActiveReference);
     connect(accept, &QToolButton::clicked, this, &FormulaPopupEditor::accept);
     connect(cancel, &QToolButton::clicked, this, &FormulaPopupEditor::cancel);
+    connect(clearButton_, &QToolButton::clicked, this, &FormulaPopupEditor::clear);
+    connect(toggleButton_, &QToolButton::clicked, this, [this] { setExpanded(!expanded_); });
 
     code_->setFunctions(session_.formulas().callableNames());
+    setExpanded(false);
     setZoom(1.0);
 }
 
@@ -417,12 +481,19 @@ FormulaPopupEditor::~FormulaPopupEditor()
     completion_->hide();
 }
 
-void FormulaPopupEditor::open(const core::CellKey& cell, const QRectF& anchor, const QString& initial)
+void FormulaPopupEditor::open(const core::ColumnKey& column, int previewRow, const QRectF& anchor, const QString& initial)
 {
-    cell_ = cell;
-    const core::Table* table = session_.model().tableById(cell.tableId);
-    where_ = table != nullptr ? formula::Location{cell.tableId, table->rowPos(cell.rowId), table->colPos(cell.colId)}
-                              : formula::Location{};
+    column_ = column;
+    const core::Table* table = session_.model().tableById(column.tableId);
+    const int colPos = table != nullptr ? table->colPos(column.colId) : -1;
+    // The preview needs a data row; a band row gives the first one.
+    if (table != nullptr && !table->isBodyRow(previewRow)) {
+        previewRow = table->firstBodyRow();
+    }
+    where_ = formula::Location{column.tableId, previewRow, colPos};
+    title_->setText(columnTitleLabel());
+    const core::Table::Column* edited = table != nullptr ? table->column(column.colId) : nullptr;
+    clearButton_->setEnabled(edited != nullptr && edited->isFormula());
     activeReference_.reset();
 
     // While the text is set nothing is compiled; one pass follows.
@@ -430,7 +501,7 @@ void FormulaPopupEditor::open(const core::CellKey& cell, const QRectF& anchor, c
     code_->setPlainText(initial);
     opening_ = false;
     code_->moveCursor(QTextCursor::End);
-    resize(std::max(kMinWidth, static_cast<int>(anchor.width()) * 2 + 120), kPanelHeight);
+    resize(std::max(kMinWidth, static_cast<int>(anchor.width()) * 2 + 120), expanded_ ? kExpandedHeight : kPanelHeight);
     moveAbove(anchor);
     show();
     raise();
@@ -449,6 +520,18 @@ void FormulaPopupEditor::close()
 QString FormulaPopupEditor::source() const
 {
     return code_->toPlainText();
+}
+
+void FormulaPopupEditor::setPreviewRow(int rowPos)
+{
+    const core::Table* table = session_.model().tableById(column_.tableId);
+    if (table == nullptr || rowPos == where_.rowPos || !table->isBodyRow(rowPos)) {
+        return;
+    }
+    where_.rowPos = rowPos;
+    // The offsets of the formula read other cells now.
+    recompile();
+    updatePreview();
 }
 
 void FormulaPopupEditor::insertText(const QString& text)
@@ -472,6 +555,19 @@ int FormulaPopupEditor::referenceAt(int position) const
         const int end = textPositionOf(text, span.start + span.length);
         if (position >= start && position <= end) {
             return span.slot;
+        }
+    }
+    return -1;
+}
+
+int FormulaPopupEditor::pillMenuAt(const QPoint& point) const
+{
+    for (const PillRect& pill : pillRectangles()) {
+        if (!pill.arrowHere || point.y() < pill.rect.top() || point.y() > pill.rect.bottom()) {
+            continue;
+        }
+        if (point.x() >= pill.rect.right() - kPillArrowWidth && point.x() <= pill.rect.right() + 3) {
+            return pill.slot;
         }
     }
     return -1;
@@ -535,12 +631,13 @@ void FormulaPopupEditor::setZoom(double zoom)
     code_->setFont(theme().monospace(theme().baseFontSize * factor));
     equals_->setFont(theme().monospace(theme().baseFontSize * factor));
     status_->setFont(theme().sans(theme().chromeFontSize * factor));
+    title_->setFont(theme().sans(theme().chromeFontSize * factor, QFont::DemiBold));
     code_->document()->setDefaultFont(code_->font());
 }
 
 void FormulaPopupEditor::moveAbove(const QRectF& anchor)
 {
-    // Below the cell; above it when the panel would leave the viewport.
+    // Below the anchor; above it when the panel would leave the viewport.
     QPoint target(static_cast<int>(anchor.left()), static_cast<int>(anchor.bottom()) + 6);
     if (parentWidget() != nullptr) {
         if (target.y() + height() > parentWidget()->height()) {
@@ -559,10 +656,27 @@ void FormulaPopupEditor::accept()
     emit committed(text);
 }
 
+void FormulaPopupEditor::clear()
+{
+    close();
+    emit cleared();
+}
+
 void FormulaPopupEditor::cancel()
 {
     close();
     emit cancelled();
+}
+
+void FormulaPopupEditor::setExpanded(bool expanded)
+{
+    expanded_ = expanded;
+    toggleButton_->setText(expanded_ ? QString::fromUtf8("折叠 ▴") : QString::fromUtf8("展开 ▾"));
+    toggleButton_->setToolTip(expanded_ ? "折叠为一行" : "展开为多行编辑区");
+    if (isVisible()) {
+        // The top-left corner stays where it is.
+        resize(width(), expanded_ ? kExpandedHeight : kPanelHeight);
+    }
 }
 
 void FormulaPopupEditor::onTextChanged()
@@ -622,14 +736,19 @@ void FormulaPopupEditor::publishHighlights()
 
 std::vector<FormulaPopupEditor::PillRect> FormulaPopupEditor::pillRectangles() const
 {
-    std::vector<PillRect> pills;
     const QString text = code_->toPlainText();
+    std::vector<PillRect> pills;
     for (const formula::PillSpan& span : compiled_.sourceSpans) {
         QTextCursor start = code_->textCursor();
         start.setPosition(textPositionOf(text, span.start));
         QTextCursor end = code_->textCursor();
         const int endPosition = textPositionOf(text, span.start + span.length);
         end.setPosition(endPosition);
+
+        // A relative column and a single named cell have a menu; a range
+        // does not. The arrow sits where the reference ends.
+        const bool menu = compiled_.ok && span.slot < static_cast<int>(compiled_.ir.refs.size())
+            && compiled_.ir.refs[static_cast<std::size_t>(span.slot)].isSingleValue();
 
         // A reference does not wrap, but a line break may sit inside a long
         // one: a rectangle per line then.
@@ -644,9 +763,12 @@ std::vector<FormulaPopupEditor::PillRect> FormulaPopupEditor::pillRectangles() c
             const QRect first = code_->cursorRect(line);
             const QRect lastRect = code_->cursorRect(lineEnd);
             PillRect pill;
+            pill.slot = span.slot;
             pill.color = referenceColor(span.slot);
             pill.active = activeReference_.has_value() && *activeReference_ == span.slot;
             pill.rect = QRect(first.left(), first.top(), std::max(6, lastRect.right() - first.left() + 1), first.height());
+            pill.menu = menu;
+            pill.arrowHere = last;
             pills.push_back(pill);
             if (last || !lineEnd.movePosition(QTextCursor::NextBlock)) {
                 break;
@@ -658,26 +780,66 @@ std::vector<FormulaPopupEditor::PillRect> FormulaPopupEditor::pillRectangles() c
     return pills;
 }
 
+QString FormulaPopupEditor::columnTitleLabel() const
+{
+    const core::Table* table = session_.model().tableById(column_.tableId);
+    if (table == nullptr) {
+        return {};
+    }
+    // "收支明细 · 列 D（余额）": the table, the letter, and the header title.
+    const int colPos = table->colPos(column_.colId);
+    QString label = QString::fromStdString(table->name()) + QString::fromUtf8(" · 列 ")
+        + QString::fromStdString(core::columnLabel(colPos));
+    const std::string title = table->columnTitle(colPos);
+    if (!title.empty()) {
+        label += QString::fromUtf8("（") + QString::fromStdString(title) + QString::fromUtf8("）");
+    }
+    return label;
+}
+
 void FormulaPopupEditor::updatePreview()
 {
     const QString text = source();
     if (text.trimmed().isEmpty()) {
         status_->setStyleSheet("color: #6B7280;");
-        status_->setText("输入公式，例如 SUM(A1:A10)；点击画布上的单元格可以插入引用");
+        status_->setText(QString::fromUtf8(
+            "输入列公式，例如 (余额$1 ?? 0) + 收入 - 支出；点击本表列头引用该列在当前行的值，点击单元格或框选区域插入绝对引用"));
+        return;
+    }
+    recompile();
+    if (!compiled_.ok) {
+        status_->setStyleSheet("color: #C62828;");
+        status_->setText(QString::fromUtf8("错误: ") + QString::fromStdString(compiled_.error));
         return;
     }
     std::string error;
     const auto value = session_.formulas().preview(where_, text.toStdString(), &error);
-    if (value.has_value()) {
-        const core::FormatContext context{0, session_.model().settings().defaultCurrency};
-        const std::string shown = value->type() == core::CellValueType::Json ? value->text()
-                                                                              : core::ValueFormatter::text(*value, core::CellFormat{}, context);
-        status_->setStyleSheet("color: #1D2433;");
-        status_->setText("预览: " + QString::fromStdString(shown));
+    if (!value.has_value()) {
+        status_->setStyleSheet("color: #C62828;");
+        status_->setText(QString::fromUtf8("错误: ") + QString::fromStdString(error));
         return;
     }
-    status_->setStyleSheet("color: #C62828;");
-    status_->setText("错误: " + QString::fromStdString(error));
+    status_->setStyleSheet("color: #1D2433;");
+
+    // "第 3 行预览: 余额$1 = 1200 -> 结果 = 1600": what the row offsets read
+    // for this data row, then what the formula computes.
+    const std::string& currency = session_.model().settings().defaultCurrency;
+    const std::string sourceText = text.toStdString();
+    QStringList read;
+    for (const auto& [slot, offset] : session_.formulas().offsetValues(where_, compiled_.ir)) {
+        if (slot < 0 || slot >= static_cast<int>(compiled_.sourceSpans.size())) {
+            continue;
+        }
+        const formula::PillSpan& span = compiled_.sourceSpans[static_cast<std::size_t>(slot)];
+        const QString name = QString::fromStdString(sourceText.substr(span.start, span.length));
+        read << name + " = " + shownValue(offset, "null", currency);
+    }
+    QString line = QString::fromUtf8("第 %1 行预览: ").arg(where_.rowPos + 1);
+    if (!read.isEmpty()) {
+        line += read.join(QString::fromUtf8(", ")) + QString::fromUtf8(" -> ");
+    }
+    line += QString::fromUtf8("结果 = ") + shownValue(*value, "null", currency);
+    status_->setText(line);
 }
 
 void FormulaPopupEditor::showCompletion()
@@ -691,7 +853,8 @@ void FormulaPopupEditor::showCompletion()
     const auto odd = [](const QString& text, QChar mark) {
         return std::count(text.begin(), text.end(), mark) % 2 == 1;
     };
-    if (!match.hasMatch() || odd(line, QChar('"')) || odd(line, QChar('\'')) || line.contains("//")) {
+    if (!match.hasMatch() || match.capturedLength() == 0 || odd(line, QChar('"')) || odd(line, QChar('\''))
+        || line.contains("//")) {
         completion_->hide();
         return;
     }
@@ -715,6 +878,20 @@ void FormulaPopupEditor::showCompletion()
         }
     } else {
         if (!afterDot) {
+            // The columns of this table, each with the row offsets they are
+            // most often read with.
+            if (const core::Table* table = session_.model().tableById(column_.tableId)) {
+                for (int c = 0; c < table->colCount(); ++c) {
+                    const QString column = QString::fromStdString(
+                        formula::FormulaCompiler::columnReferenceText(session_.model(), where_, c));
+                    if (column.isEmpty()) {
+                        continue;
+                    }
+                    offer(column, kColumnKind);
+                    offer(column + "$1", kColumnUpKind);
+                    offer(column + "$-1", kColumnDownKind);
+                }
+            }
             for (const std::string& name : session_.formulas().callableNames()) {
                 offer(QString::fromStdString(name), kFunctionKind);
             }
@@ -768,36 +945,58 @@ void FormulaPopupEditor::applyCompletion(int row)
     code_->setFocus();
 }
 
-void FormulaPopupEditor::showLockMenu(int slot)
+void FormulaPopupEditor::showPillMenu(int slot)
 {
     if (slot < 0 || slot >= static_cast<int>(compiled_.ir.refs.size())) {
         return;
     }
     using Compiler = formula::FormulaCompiler;
-    const formula::RefSlot& ref = compiled_.ir.refs[static_cast<std::size_t>(slot)];
-    const auto bounds = Compiler::resolveReference(session_.model(), ref, where_);
+    const core::DocumentModel& model = session_.model();
+    const formula::RefSlot ref = compiled_.ir.refs[static_cast<std::size_t>(slot)]; // a copy: the menu outlives recompiles
+    const auto bounds = Compiler::resolveReference(model, ref, where_);
     if (!bounds.has_value()) {
         return;
     }
-    Compiler::CellRect rect{bounds->row1, bounds->col1, bounds->row2, bounds->col2};
-    rect.wholeRows = ref.kind == formula::RefSlot::Kind::RowRange;
-    rect.wholeColumns = ref.kind == formula::RefSlot::Kind::ColRange;
 
-    struct Choice {
-        const char* text;
-        Compiler::ReferenceLocks locks;
-    };
-    const Choice choices[]{
-        {"相对引用（填充时自动调整）", Compiler::ReferenceLocks{}},
-        {"保留行（如 A$1）", Compiler::ReferenceLocks{true, false, true, false}},
-        {"保留列（如 $A1）", Compiler::ReferenceLocks{false, true, false, true}},
-        {"保留行与列（如 $A$1）", Compiler::ReferenceLocks{true, true, true, true}},
-    };
     QMenu menu(this);
-    for (const Choice& choice : choices) {
-        menu.addAction(QString::fromUtf8(choice.text), this, [this, slot, rect, locks = choice.locks, ref] {
-            const std::string text = Compiler::referenceText(session_.model(), where_, ref.tableId, rect, locks, ref.explicitTable);
-            replaceReference(slot, QString::fromStdString(text));
+    if (ref.kind == formula::RefSlot::Kind::ColRel) {
+        // How many data rows away the column is read (doc 04 section 2.2).
+        const auto offer = [&](std::int32_t rowDelta, const char* text) {
+            menu.addAction(QString::fromUtf8(text), this, [this, slot, ref, rowDelta] {
+                const core::Table* table = session_.model().tableById(column_.tableId);
+                const int colPos = table != nullptr ? table->colPos(ref.colId) : -1;
+                replaceReference(slot, QString::fromStdString(
+                    Compiler::columnReferenceText(session_.model(), where_, colPos, rowDelta)));
+            });
+        };
+        offer(0, "当前行");
+        offer(-1, "上一行 $1");
+        offer(-2, "上两行 $2");
+        offer(1, "下一行 $-1");
+        menu.addSeparator();
+        menu.addAction(QString::fromUtf8("自定义偏移…"), this, [this, slot, ref] {
+            // The dialog counts rows upwards, as $N does.
+            bool ok = false;
+            const int rows = QInputDialog::getInt(this, QString::fromUtf8("行偏移"),
+                QString::fromUtf8("向上几行读取（$N）；负数向下（$-N）："), ref.rowDelta == 0 ? 1 : -ref.rowDelta, -9999, 9999,
+                1, &ok);
+            if (!ok) {
+                return;
+            }
+            const core::Table* table = session_.model().tableById(column_.tableId);
+            const int colPos = table != nullptr ? table->colPos(ref.colId) : -1;
+            replaceReference(slot, QString::fromStdString(
+                Compiler::columnReferenceText(session_.model(), where_, colPos, -static_cast<std::int32_t>(rows))));
+        });
+        menu.addSeparator();
+    }
+    if (ref.kind == formula::RefSlot::Kind::ColRel || ref.kind == formula::RefSlot::Kind::CellAbs) {
+        // One value, or every data row of its column.
+        menu.addAction(QString::fromUtf8("整列区域（如 B:B）"), this, [this, slot, ref, col = bounds->col1] {
+            Compiler::CellRect rect{0, col, 0, col};
+            rect.wholeColumns = true;
+            replaceReference(slot, QString::fromStdString(Compiler::referenceText(session_.model(), where_, ref.tableId, rect,
+                ref.explicitTable)));
         });
     }
     menu.exec(QCursor::pos());

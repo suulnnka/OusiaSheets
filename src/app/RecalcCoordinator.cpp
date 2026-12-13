@@ -41,36 +41,6 @@ void pushUnique(std::vector<T>& values, const T& value)
     }
 }
 
-// Rows/columns were inserted, removed, moved or the bands changed: the
-// dependents must be re-subscribed and their displayed source rewritten.
-bool isStructureKind(EventKind kind)
-{
-    switch (kind) {
-    case EventKind::RowsChanged:
-    case EventKind::RowsRemoved:
-    case EventKind::ColsChanged:
-    case EventKind::ColsRemoved:
-    case EventKind::TableOptionsChanged:
-        return true;
-    default:
-        return false;
-    }
-}
-
-// The row count and the header titles define the SQL schema.
-bool isRowColKind(EventKind kind)
-{
-    switch (kind) {
-    case EventKind::RowsChanged:
-    case EventKind::RowsRemoved:
-    case EventKind::ColsChanged:
-    case EventKind::ColsRemoved:
-        return true;
-    default:
-        return false;
-    }
-}
-
 } // namespace
 
 RecalcCoordinator::RecalcCoordinator(core::DocumentModel& model, formula::FormulaEngine& formulas, Listener& listener)
@@ -113,68 +83,120 @@ formula::RecalcReport RecalcCoordinator::process(const std::vector<core::Documen
     }
     for (const core::EntityId id : before) {
         if (nowIds.count(id) == 0) {
-            addReport(report, formulas_.afterGridRemoved(id));
+            formulas_.afterGridRemoved(id);
             schemaDirty_ = true;
         }
     }
     std::vector<core::CellKey> seeds;
     std::vector<core::CellKey> querySeeds;
+    bool arrivedWithFormulas = false; // its formulas' text names what it came with
     for (const core::Grid* grid : current) {
         if (before.count(grid->id()) != 0) {
             continue;
         }
         schemaDirty_ = true;
         if (const auto* table = dynamic_cast<const core::Table*>(grid)) {
-            for (const auto& row : table->rows) {
-                for (const auto& [colId, cell] : row.cells) {
-                    if (cell.isFormula()) {
-                        formulas_.registerCell(core::CellKey{table->id(), row.id, colId});
-                    }
-                }
+            // A table new to the engine brings its column formulas along;
+            // what reads it is stale, since references to it resolve now.
+            formulas_.syncTable(*table);
+            formulas_.afterGridAdded(table->id());
+            for (const core::Table::Column& column : table->cols) {
+                arrivedWithFormulas = arrivedWithFormulas || column.isFormula();
             }
-        } else if (const auto* queryTable = dynamic_cast<const core::QueryTable*>(grid)) {
-            formulas_.setQueryTable(queryTable->id(), {});
-            querySeeds.push_back(formula::queryTableNode(queryTable->id()));
+        } else if (dynamic_cast<const core::QueryTable*>(grid) != nullptr) {
+            formulas_.setQueryTable(grid->id(), {});
+            querySeeds.push_back(formula::queryTableNodeKey(grid->id()));
         }
     }
     grids_ = std::move(nowIds);
 
-    // 2. Structural changes re-subscribe the dependents; row/column changes
-    //    also invalidate the SQL schema. An object replaced in place (removed
-    //    and added again with the same id inside one unit) is a schema change
-    //    too and gives its query another run.
-    std::unordered_set<core::EntityId> structured;
+    // 2. Structural changes tell the formula engine what it must compute
+    //    again; row and column changes also invalidate the SQL schema. An
+    //    object replaced in place (removed and added again with the same id
+    //    inside one unit) is a schema change too and gives its query another
+    //    run.
+    // What the structure events mean for the formulas, per table.
+    std::unordered_map<core::EntityId, formula::StructureChange> changes;
+    // A formula's text shows other rows, columns and names. A copied table
+    // reads the copies of what it read: its text is written again for them.
+    bool titlesMoved = arrivedWithFormulas;
+    const auto changeOf = [this, &changes](core::EntityId tableId) -> formula::StructureChange& {
+        return changes[tableId];
+    };
     for (std::size_t i = 0; i < inputCount; ++i) {
         const core::DocumentChangeEvent& event = events[i];
         // The name of a sheet qualifies its tables in SQL statements.
         if (event.kind == EventKind::SheetChanged) {
             schemaDirty_ = true;
+            titlesMoved = true;
         }
         const bool gridExists = model_.gridById(event.objectId) != nullptr;
         if (!gridExists) {
             continue;
         }
-        if (isStructureKind(event.kind)) {
-            if (structured.insert(event.objectId).second) {
-                addReport(report, formulas_.afterStructureChanged(event.objectId));
-            }
-            // The header band decides which cells name the SQL columns.
-            if (isRowColKind(event.kind) || event.kind == EventKind::TableOptionsChanged) {
-                schemaDirty_ = true;
-            }
-        } else if (event.kind == EventKind::ObjectChanged) {
-            schemaDirty_ = true; // a grid's name is part of the schema
-        } else if ((event.kind == EventKind::ObjectRemoved || event.kind == EventKind::ObjectAdded)
-            && before.count(event.objectId) != 0) {
+        switch (event.kind) {
+        case EventKind::RowsChanged:
+            // A resized or restyled row is current as it is; rows that are
+            // new or moved change what the formulas read.
+            titlesMoved = true;
             schemaDirty_ = true;
-            if (model_.queryTableById(event.objectId) != nullptr) {
-                pushUnique(querySeeds, formula::queryTableNode(event.objectId));
+            if (event.rowChange == core::DocumentChangeEvent::RowChange::Inserted) {
+                formula::StructureChange& change = changeOf(event.objectId);
+                change.insertedRows.insert(change.insertedRows.end(), event.rowIds.begin(), event.rowIds.end());
+            } else if (event.rowChange == core::DocumentChangeEvent::RowChange::Reordered) {
+                changeOf(event.objectId).rowsReordered = true;
             }
+            break;
+        case EventKind::RowsRemoved:
+            changeOf(event.objectId).rowsRemoved = true;
+            titlesMoved = true;
+            schemaDirty_ = true;
+            break;
+        case EventKind::ColsChanged:
+            // A column may carry a formula now, or have lost it.
+            formulas_.syncTableById(event.objectId);
+            titlesMoved = true;
+            schemaDirty_ = true;
+            if (event.colChange == core::DocumentChangeEvent::ColumnChange::Inserted) {
+                changeOf(event.objectId).columnsChanged = true;
+            }
+            break;
+        case EventKind::ColsRemoved:
+            formulas_.syncTableById(event.objectId);
+            changeOf(event.objectId).columnsChanged = true;
+            titlesMoved = true;
+            schemaDirty_ = true;
+            break;
+        case EventKind::TableOptionsChanged:
+            // The header band decides which cells name the SQL columns; the
+            // engine finds out whether it moved, which rows a formula computes.
+            changeOf(event.objectId).optionsChanged = true;
+            titlesMoved = true;
+            schemaDirty_ = true;
+            break;
+        case EventKind::ObjectChanged:
+            schemaDirty_ = true; // a grid's name is part of the schema
+            titlesMoved = true;
+            break;
+        case EventKind::ObjectRemoved:
+        case EventKind::ObjectAdded:
+            if (before.count(event.objectId) != 0) {
+                schemaDirty_ = true;
+                if (model_.queryTableById(event.objectId) != nullptr) {
+                    pushUnique(querySeeds, formula::queryTableNodeKey(event.objectId));
+                }
+            }
+            break;
+        default:
+            break;
         }
+    }
+    for (const auto& [tableId, change] : changes) {
+        formulas_.afterStructureChanged(tableId, change);
     }
 
     // 3. The script library was replaced: reload it and recompute every
-    //    formula that calls a function of the old or the new name set.
+    //    formula column that calls a function of the old or the new name set.
     bool scriptsChanged = false;
     for (std::size_t i = 0; i < inputCount && !scriptsChanged; ++i) {
         scriptsChanged = events[i].kind == EventKind::CustomFunctionsChanged;
@@ -189,9 +211,7 @@ formula::RecalcReport RecalcCoordinator::process(const std::vector<core::Documen
             pushUnique(names, name);
         }
         for (const std::string& name : names) {
-            for (const core::CellKey& caller : formulas_.dependentsOfCustomFunction(name)) {
-                pushUnique(seeds, caller);
-            }
+            formulas_.afterCustomFunctionChanged(name);
         }
         scriptNames_ = formulas_.customFunctionNames();
     }
@@ -200,12 +220,12 @@ formula::RecalcReport RecalcCoordinator::process(const std::vector<core::Documen
     for (std::size_t i = 0; i < inputCount; ++i) {
         const core::DocumentChangeEvent& event = events[i];
         if (event.kind == EventKind::ObjectChanged && model_.queryTableById(event.objectId) != nullptr) {
-            pushUnique(querySeeds, formula::queryTableNode(event.objectId));
+            pushUnique(querySeeds, formula::queryTableNodeKey(event.objectId));
         }
     }
 
-    // 5. Edited cells; a formula installed in this unit is registered but not
-    //    yet computed, so its key seeds the run as well.
+    // 5. Edited cells; a header cell names an SQL column and may name a
+    //    column in a formula, so the schema and the formulas' text follow it.
     for (std::size_t i = 0; i < inputCount; ++i) {
         const core::DocumentChangeEvent& event = events[i];
         if (event.kind != EventKind::CellsChanged) {
@@ -214,14 +234,20 @@ formula::RecalcReport RecalcCoordinator::process(const std::vector<core::Documen
         for (const core::CellKey& key : event.cells) {
             if (const core::Table* table = model_.tableById(key.tableId); table != nullptr) {
                 pushUnique(seeds, key);
-                // A header cell names an SQL column: the schema is stale.
-                if (table->rowPos(key.rowId) < table->headerRows()) {
+                if (table->rowPos(key.rowId) >= 0 && table->rowPos(key.rowId) < table->headerRows()) {
                     schemaDirty_ = true;
+                    titlesMoved = true;
                 }
             } else if (model_.gridById(key.tableId) != nullptr) {
                 pushUnique(seeds, key);
             }
         }
+    }
+
+    // The text of a column formula names rows, columns and tables by their
+    // current place and name: what moved or was renamed is written again.
+    if (titlesMoved) {
+        formulas_.refreshSources();
     }
 
     // Deferred work is never lost: it joins the seeds of this run.
@@ -233,7 +259,9 @@ formula::RecalcReport RecalcCoordinator::process(const std::vector<core::Documen
         pushUnique(seeds, key);
     }
 
-    if (autoRecalc_ && !seeds.empty()) {
+    // With no edited cell there may still be a column that a new formula, a
+    // structural change or an arrived table made stale.
+    if (autoRecalc_ && (!seeds.empty() || formulas_.hasStaleWork())) {
         addReport(report, run(seeds));
     }
     pending_ = report.pending;

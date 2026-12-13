@@ -21,8 +21,9 @@ namespace ousia::ui {
 // Everything goes through commands, so a paste can be undone.
 //
 // The formats on the system clipboard:
-//   application/x-ousia-cells   internal JSON: values, formula sources, style
-//                               and format content (not ids), cell by cell
+//   application/x-ousia-cells   internal JSON: values, style and format
+//                               content (not ids), cell by cell; whole columns
+//                               bring their column formulas along
 //   application/x-ousia-objects internal JSON: whole objects as the storage
 //                               layer's JSON describes them
 //   text/plain                  TSV of what the cells display
@@ -35,11 +36,14 @@ public:
 
     ClipboardService(app::DocumentSession& session, QClipboard* clipboard, QObject* parent = nullptr);
 
-    // Cells of a table. Cut empties values and formulas; styles stay.
+    // Cells of a table. Cut empties values; styles stay, and so does what the
+    // data rows of a formula column compute.
     bool copyCells(core::EntityId tableId, const CellRange& range, Action action);
     // Pastes the clipboard into the table with its top-left cell at *row*,
     // *col*: OusiaSheets cells, a rectangular text (TSV, or one field per
-    // line), or anything else as the text of the one cell.
+    // line), or anything else as the text of the one cell. Text is pasted as
+    // values; OusiaSheets cells copied as whole columns also give the target
+    // columns their column formulas (or take them away).
     bool pasteCells(core::EntityId tableId, int row, int col);
     static bool hasCells(const QClipboard* clipboard);
 

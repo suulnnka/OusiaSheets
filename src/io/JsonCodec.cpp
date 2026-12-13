@@ -84,7 +84,7 @@ core::Json exportedValue(const core::Grid& grid, const int rowPos, const int col
     case core::CellValueType::Error:
         return core::Json(value.toPlainString());
     case core::CellValueType::Empty:
-    case core::CellValueType::Formula:
+    case core::CellValueType::Computed:
         break;
     }
     return core::Json(nullptr);

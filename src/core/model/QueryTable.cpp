@@ -40,7 +40,7 @@ Json valueToJson(const CellValue& value)
         }
         return Json(value.text());
     }
-    case CellValueType::Formula: return Json(nullptr);
+    case CellValueType::Computed: return Json(nullptr);
     }
     return Json(nullptr);
 }

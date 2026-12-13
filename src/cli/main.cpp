@@ -7,20 +7,25 @@
 //   ousia-cli tables     <file.ousia>
 //   ousia-cli recalc     <file.ousia>
 //   ousia-cli set        <file.ousia> <table> <cell> <value> [<cell> <value> ...] [--sheet <sheet>]
+//   ousia-cli formula    <file.ousia> <table> <column> "=..." [--sheet <sheet>]
+//   ousia-cli formula    <file.ousia> <table> <column> --clear [--sheet <sheet>]
 //   ousia-cli cells      <file.ousia> <table> [--sheet <sheet>] [--raw] [--delimiter <c>]
 //   ousia-cli export     csv|json <file.ousia> <table> [--out <path>] [--sheet <sheet>] [--raw] [--delimiter <c>]
 //   ousia-cli import     csv|json <file.ousia> <path> [--sheet <sheet>] [--name <table>] [--no-header] [--delimiter <c>]
 //   ousia-cli sql        <file.ousia> "<SELECT ...>"
 //   ousia-cli eval       <file.ousia> "<expression>"
 //
-// A value that starts with "=" is a formula; anything else is read like text
-// typed into a cell (number, date, boolean, text).
+// A value is read like text typed into a cell (number, date, boolean, text).
+// A formula is a property of a column (doc 04 section 2.1): "formula" gives
+// one to a column, named by its letter or its header title, and it is computed
+// for every data row of that column.
 
 #include "core/model/Document.h"
 #include "core/model/QueryTable.h"
 #include "core/model/Table.h"
 #include "core/types/CellFormat.h"
 #include "core/util/ColumnLabel.h"
+#include "core/util/Text.h"
 #include "core/value/InputParser.h"
 #include "formula/FormulaEngine.h"
 #include "io/CsvCodec.h"
@@ -54,6 +59,7 @@ struct Options {
     std::string delimiter;
     bool raw = false;
     bool noHeader = false;
+    bool clear = false; // formula <...> --clear
     std::vector<std::string> positional;
 };
 
@@ -62,9 +68,12 @@ int usage()
     std::cout << "usage: ousia-cli <command> ...\n"
                  "  new    <file.ousia>                    create an empty document\n"
                  "  info   <file.ousia>                    sheets, tables and cell counts\n"
-                 "  tables <file.ousia>                    list tables and query tables\n"
-                 "  recalc <file.ousia>                    recompute every formula and query table\n"
-                 "  set    <file.ousia> <table> <cell> <value> [...]   cell like B3; \"=...\" is a formula\n"
+                 "  tables <file.ousia>                    list tables, query tables and formula columns\n"
+                 "  recalc <file.ousia>                    recompute every formula column and query table\n"
+                 "  set    <file.ousia> <table> <cell> <value> [...]   cell like B3; a value, never a formula\n"
+                 "  formula <file.ousia> <table> <column> \"=...\"       the formula of a column (B, or its title),\n"
+                 "                                                 computed for every data row of that column\n"
+                 "  formula <file.ousia> <table> <column> --clear       turn the column back into a data column\n"
                  "  cells  <file.ousia> <table>            print a table as delimited text\n"
                  "  export csv|json <file.ousia> <table> [--out <path>]\n"
                  "  import csv|json <file.ousia> <path> [--name <table>] [--no-header]\n"
@@ -131,6 +140,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.raw = true;
         } else if (arg == "--no-header") {
             options.noHeader = true;
+        } else if (arg == "--clear") {
+            options.clear = true;
         } else if (arg.rfind("--", 0) == 0) {
             return false;
         } else {
@@ -250,21 +261,32 @@ core::Grid* gridOf(core::DocumentModel& model, const Options& options)
 // "B3" -> { row 2, column 1 }.
 std::optional<std::pair<int, int>> parseAddress(std::string_view text)
 {
-    std::size_t i = 0;
     int column = 0;
-    while (i < text.size() && std::isalpha(static_cast<unsigned char>(text[i]))) {
+    std::size_t i = 0;
+    for (; i < text.size() && std::isalpha(static_cast<unsigned char>(text[i])); ++i) {
         column = column * 26 + (std::toupper(static_cast<unsigned char>(text[i])) - 'A' + 1);
-        ++i;
     }
     int row = 0;
-    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+    for (; i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])); ++i) {
         row = row * 10 + (text[i] - '0');
-        ++i;
     }
     if (i != text.size() || column == 0 || row == 0) {
         return std::nullopt;
     }
     return std::pair<int, int>{row - 1, column - 1};
+}
+
+// "D" -> column 3; nullopt for anything that is not a column letter.
+std::optional<int> parseColumn(std::string_view text)
+{
+    int column = 0;
+    for (const char c : text) {
+        if (!std::isalpha(static_cast<unsigned char>(c))) {
+            return std::nullopt;
+        }
+        column = column * 26 + (std::toupper(static_cast<unsigned char>(c)) - 'A' + 1);
+    }
+    return column > 0 ? std::optional<int>(column - 1) : std::nullopt;
 }
 
 int cmdNew(const Options& options)
@@ -318,7 +340,26 @@ int cmdTables(const Options& options)
     }
     for (const core::Grid* grid : session.model.grids()) {
         std::cout << (grid->isQueryTable() ? "query  " : "table  ") << sql::SqlQueryEngine::qualifiedName(session.model, grid->id())
-                  << "  " << grid->rowCount() << " x " << grid->colCount() << '\n';
+                  << "  " << grid->rowCount() << " x " << grid->colCount();
+        // The formula columns, by letter and header title.
+        std::string formulas;
+        for (int col = 0; col < grid->colCount(); ++col) {
+            if (!grid->isFormulaColumn(col)) {
+                continue;
+            }
+            formulas += formulas.empty() ? "" : ", ";
+            formulas += core::columnLabel(col);
+            if (const auto* table = dynamic_cast<const core::Table*>(grid)) {
+                const std::string title = table->columnTitle(col);
+                if (!title.empty()) {
+                    formulas += "(" + title + ")";
+                }
+            }
+        }
+        if (!formulas.empty()) {
+            std::cout << "  formulas: " << formulas;
+        }
+        std::cout << '\n';
     }
     if (const core::Status status = session.repository.close(); !status.ok) {
         return fail(status.message);
@@ -326,7 +367,7 @@ int cmdTables(const Options& options)
     return 0;
 }
 
-// Writes the recalculated cached values of the formula cells to the file.
+// Writes the recalculated values of the formula columns to the file.
 void persistFormulaResults(Session& session, const formula::RecalcReport& report)
 {
     std::vector<core::DocumentChangeEvent> events;
@@ -394,23 +435,18 @@ int cmdSet(Options options)
         if (row >= table->rowCount() || col >= table->colCount()) {
             return fail(options.positional[i] + " lies outside the table");
         }
+        // The data rows of a formula column show what its formula computes.
+        if (table->isComputed(row, col)) {
+            return fail(options.positional[i] + " is computed by the formula of column " + std::string(core::columnLabel(col))
+                + "; change that formula with: ousia-cli formula");
+        }
         const std::string& text = options.positional[i + 1];
         const core::CellKey key{table->id(), table->rowIdAt(row), table->colIdAt(col)};
-        if (const auto source = core::formulaSourceOf(text); source.has_value()) {
-            std::string error;
-            if (!session.formulas->setFormula(key, *source, &error)) {
-                return fail("in " + options.positional[i] + ": " + error);
-            }
-        } else {
-            core::Cell& cell = table->cellOrCreate(key.rowId, key.colId);
-            if (cell.isFormula()) {
-                session.formulas->unregisterCell(key);
-                cell.formula.clear();
-                cell.formulaIr.clear();
-            }
-            const core::CellFormat* format = session.model.formats().find(cell.formatId);
-            cell.value = core::parseCellInput(text, format != nullptr ? *format : core::CellFormat{}).value;
-            cell.cached = {};
+        core::Cell& cell = table->cellOrCreate(key.rowId, key.colId);
+        const core::CellFormat* format = session.model.formats().find(cell.formatId);
+        cell.value = core::parseCellInput(text, format != nullptr ? *format : core::CellFormat{}).value;
+        if (cell.isBlank()) {
+            table->pruneCell(key.rowId, key.colId);
         }
         session.model.noteCell(key.tableId, key.rowId, key.colId);
     }
@@ -422,6 +458,78 @@ int cmdSet(Options options)
     if (const core::Status status = session.repository.close(); !status.ok) {
         return fail(status.message);
     }
+    return 0;
+}
+
+// The formula of one column: set, or cleared with --clear. The column is
+// named by its letter (D) or by the title of its last header row (doc 04
+// section 2.2); the formula is computed for every data row of the column.
+int cmdFormula(Options options)
+{
+    if (options.positional.size() < 3 || (!options.clear && options.positional.size() < 4)
+        || (options.clear && options.positional.size() > 3)) {
+        return usage();
+    }
+    options.file = options.positional[0];
+    options.table = options.positional[1];
+    const std::string& spec = options.positional[2];
+    Session session;
+    if (!session.open(options.file, nullptr)) {
+        return 1;
+    }
+    core::Grid* grid = gridOf(session.model, options);
+    auto* table = dynamic_cast<core::Table*>(grid);
+    if (table == nullptr) {
+        return fail("no editable table named '" + options.table + "'");
+    }
+    // A column letter wins over a title that happens to be letters ("B").
+    int col = -1;
+    if (const auto letter = parseColumn(spec); letter.has_value() && *letter < table->colCount()) {
+        col = *letter;
+    } else if (const EntityId byTitle = table->columnByTitle(spec); byTitle != core::kInvalidId) {
+        col = table->colPos(byTitle);
+    }
+    if (col < 0) {
+        return fail("'" + spec + "' is not a column of '" + options.table
+            + "': name it by its letter (D) or by its header title");
+    }
+    const core::ColumnKey column{table->id(), table->colIdAt(col)};
+    const std::string name = std::string(core::columnLabel(col)) + "(" + table->columnTitle(col) + ")";
+
+    if (options.clear) {
+        if (!table->isFormulaColumn(col)) {
+            return fail("column " + name + " has no formula");
+        }
+        session.formulas->clearColumnFormula(column);
+    } else {
+        // The "=" of a cell's formula is optional on the command line.
+        std::string source = core::trimCopy(options.positional[3]);
+        if (source.starts_with('=')) {
+            source = core::trimCopy(source.substr(1));
+        }
+        if (source.empty()) {
+            return fail("the formula is empty; --clear turns the column back into a data column");
+        }
+        std::string error;
+        const formula::CompileResult checked
+            = session.formulas->compile(formula::Location{table->id(), table->firstBodyRow(), col}, source);
+        if (!checked.ok) {
+            return fail("in the formula of column " + name + ": " + checked.error);
+        }
+        // Whatever the data rows held, the formula replaces.
+        session.model.noteCells(table->id(), table->clearColumnValues(column.colId));
+        (void)session.formulas->setColumnFormula(column, source, &error);
+    }
+
+    const formula::RecalcReport report = session.formulas->recalcAll();
+    persistFormulaResults(session, report);
+    if (const core::Status status = session.repository.saveAll(session.model); !status.ok) {
+        return fail(status.message);
+    }
+    if (const core::Status status = session.repository.close(); !status.ok) {
+        return fail(status.message);
+    }
+    std::cout << "column " << name << " of " << table->name() << (options.clear ? ": formula cleared\n" : ": formula set\n");
     return 0;
 }
 
@@ -525,14 +633,8 @@ int cmdImport(Options options)
     if (!status.ok) {
         return fail(status.message);
     }
-    // "=…" in a delimited file means a formula, as it does when typed.
-    const std::vector<core::CellKey> formulas = session.formulas->promoteTextFormulas(*imported);
-    if (!formulas.empty()) {
-        (void)session.formulas->recalc(formulas);
-        for (const core::CellKey& key : formulas) {
-            session.model.noteCell(key.tableId, key.rowId, key.colId);
-        }
-    }
+    // Imported files carry values: a formula belongs to a column and is set
+    // with "formula" (doc 01 section 7), so "=..." in a file stays the text it is.
     if (const core::Status saved = session.repository.saveAll(session.model); !saved.ok) {
         return fail(saved.message);
     }
@@ -636,6 +738,9 @@ int main(int argc, char** argv)
     }
     if (command == "set") {
         return cmdSet(options);
+    }
+    if (command == "formula") {
+        return cmdFormula(options);
     }
     if (command == "cells") {
         options.table = options.positional.size() > 1 ? options.positional[1] : std::string{};

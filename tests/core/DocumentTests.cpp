@@ -87,23 +87,33 @@ TEST_CASE("Table order keys split gaps and rebalance when exhausted", "[core][ta
         8192, 16384, 32768, 65536, 131072}));
 
     // The seventeenth insertion exhausts the gap: the table is renumbered to
-    // full steps and every row record has to be rewritten.
+    // full steps and every row record has to be rewritten. That is one event
+    // for the records; the new row is reported as new in its own, so that
+    // every formula column computes it.
     fixture.events.clear();
     fixture.model.insertRows(fixture.tableId, 1, 1);
     REQUIRE(table.rowCount() == 20);
     CHECK(keysOfRows(table) == std::vector<std::int64_t>({0, step / 2, step, 2 * step, 3 * step, 4 * step, 5 * step,
         6 * step, 7 * step, 8 * step, 9 * step, 10 * step, 11 * step, 12 * step, 13 * step, 14 * step, 15 * step,
         16 * step, 17 * step, 18 * step}));
-    REQUIRE(fixture.events.events.size() == 1);
-    CHECK(fixture.events.events.front().kind == DocumentChangeEvent::Kind::RowsChanged);
-    CHECK(fixture.events.events.front().rowIds == table.rowIds());
+    using Change = DocumentChangeEvent;
+    REQUIRE(fixture.events.events.size() == 2);
+    CHECK(fixture.events.events[0].kind == Change::Kind::RowsChanged);
+    CHECK(fixture.events.events[0].rowChange == Change::RowChange::Record);
+    CHECK(fixture.events.events[0].rowIds == table.rowIds());
+    CHECK(fixture.events.events[1].kind == Change::Kind::RowsChanged);
+    CHECK(fixture.events.events[1].rowChange == Change::RowChange::Inserted);
+    REQUIRE(fixture.events.events[1].rowIds.size() == 1);
+    CHECK(table.rowPos(fixture.events.events[1].rowIds.front()) == 1);
 
     // Inserting above the first row extends the key range downwards.
     fixture.events.clear();
     fixture.model.insertRows(fixture.tableId, 0, 1);
     CHECK(keysOfRows(table).front() == -step);
     CHECK(sortedKeys(table));
-    CHECK(fixture.events.events.front().rowIds.size() == 1); // no renumber: one new record only
+    REQUIRE(fixture.events.events.size() == 1); // no renumber: the new row only
+    CHECK(fixture.events.events.front().rowChange == Change::RowChange::Inserted);
+    CHECK(fixture.events.events.front().rowIds.size() == 1);
 }
 
 TEST_CASE("Table rows can be erased, moved and reordered", "[core][table]")

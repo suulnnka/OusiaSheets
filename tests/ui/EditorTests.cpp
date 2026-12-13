@@ -26,6 +26,7 @@ Q_DECLARE_METATYPE(std::vector<ousia::ui::ReferenceHighlight>)
 using namespace ousia;
 using ousia::core::CellKey;
 using ousia::core::CellValue;
+using ousia::core::ColumnKey;
 using ousia::core::EntityId;
 
 namespace {
@@ -45,7 +46,8 @@ QApplication& application()
     return app;
 }
 
-// A document with values in the first column of the starter table.
+// A document with values in the first column of the starter table; the
+// first row of that table is its header row.
 struct Fixture {
     app::DocumentSession session;
     EntityId tableId = core::kInvalidId;
@@ -72,12 +74,19 @@ struct Fixture {
         REQUIRE(session.execute(std::make_unique<app::EditCellsCommand>(
             std::vector<std::pair<CellKey, CellValue>>{{key(row, col), std::move(value)}})));
     }
+
+    ColumnKey column(int col)
+    {
+        const core::Table* table = session.model().tableById(tableId);
+        return ColumnKey{tableId, table->colIdAt(col)};
+    }
 };
 
 // A viewport with the formula editor of a fixture on it.
 struct EditorHarness {
     explicit EditorHarness(Fixture& fixture)
-        : editor(fixture.session, &viewport)
+        : fixture(fixture)
+        , editor(fixture.session, &viewport)
     {
         viewport.setObjectName("viewport");
         viewport.resize(900, 700);
@@ -85,9 +94,11 @@ struct EditorHarness {
         application().processEvents();
     }
 
-    void open(const CellKey& cell, const std::string& initial, const QRectF& anchor = QRectF(120, 100, 140, 30))
+    // Opens the editor on column *col*, with the preview computed for the
+    // data row *previewRow*.
+    void open(int col, const std::string& initial, const QRectF& anchor = QRectF(120, 100, 140, 30), int previewRow = 1)
     {
-        editor.open(cell, anchor, QString::fromStdString(initial));
+        editor.open(fixture.column(col), previewRow, anchor, QString::fromStdString(initial));
         application().processEvents();
     }
 
@@ -95,6 +106,7 @@ struct EditorHarness {
     QLabel* status() const { return editor.findChild<QLabel*>("formulaStatus"); }
     QListWidget* completion() const { return editor.findChild<QListWidget*>("formulaCompletion"); }
 
+    Fixture& fixture;
     QWidget viewport;
     ui::FormulaPopupEditor editor;
 };
@@ -114,23 +126,33 @@ std::vector<ui::ReferenceHighlight> lastHighlights(const QSignalSpy& spy)
 
 } // namespace
 
-TEST_CASE("The formula editor opens under the cell and previews what is typed", "[ui][formula-editor]")
+TEST_CASE("The formula editor opens under the column and previews what is typed", "[ui][formula-editor]")
 {
     Fixture fixture;
     EditorHarness harness(fixture);
     REQUIRE(harness.code() != nullptr);
     REQUIRE(harness.status() != nullptr);
 
-    SECTION("below the cell, or above it when there is no room")
+    SECTION("below the anchor, or above it when there is no room")
     {
-        harness.open(fixture.key(0, 2), "A1 + A2", QRectF(120, 100, 140, 30));
+        harness.open(2, "A1 + A2", QRectF(120, 100, 140, 30));
         CHECK(harness.editor.isVisible());
         CHECK(harness.editor.isEditing());
         CHECK(harness.editor.y() >= 130);
         CHECK(harness.editor.source() == "A1 + A2");
-        CHECK(harness.editor.cell() == fixture.key(0, 2));
+        CHECK(harness.editor.column() == fixture.column(2));
 
-        harness.open(fixture.key(5, 2), "A1", QRectF(120, 680, 140, 20));
+        // The header names the column by its table, its letter and its title.
+        QLabel* title = harness.editor.findChild<QLabel*>("formulaTitle");
+        REQUIRE(title != nullptr);
+        const core::Table* table = fixture.session.model().tableById(fixture.tableId);
+        std::string expected = table->name() + " · 列 C";
+        if (!table->columnTitle(2).empty()) {
+            expected += "（" + table->columnTitle(2) + "）";
+        }
+        CHECK(title->text().toStdString() == expected);
+
+        harness.open(2, "A1", QRectF(120, 680, 140, 20));
         CHECK(harness.editor.y() + harness.editor.height() <= 700);
 
         harness.editor.close();
@@ -139,18 +161,19 @@ TEST_CASE("The formula editor opens under the cell and previews what is typed", 
 
     SECTION("the preview follows the text")
     {
-        harness.open(fixture.key(0, 2), "A1 + A2");
-        // Computed at once when the editor opens.
-        CHECK(harness.status()->text() == QString::fromUtf8("预览: 5"));
+        harness.open(2, "A1 + A2");
+        // Computed at once when the editor opens, for the first data row.
+        CHECK(harness.editor.where().rowPos == 1);
+        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 5"));
 
         harness.editor.insertText(" * 2");
         CHECK(harness.editor.source() == "A1 + A2 * 2");
         settle();
-        CHECK(harness.status()->text() == QString::fromUtf8("预览: 8"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 8"));
 
         // The "=" that opened the editor is not part of the formula.
         harness.editor.close();
-        harness.open(fixture.key(0, 2), "");
+        harness.open(2, "");
         harness.editor.insertText("=");
         harness.editor.insertText("A1");
         CHECK(harness.editor.source() == "A1");
@@ -161,14 +184,38 @@ TEST_CASE("The formula editor opens under the cell and previews what is typed", 
         CHECK(harness.status()->text().startsWith(QString::fromUtf8("错误")));
         harness.code()->setPlainText("SUM(A1:A2) + SUM(1, 2)");
         settle();
-        CHECK(harness.status()->text() == QString::fromUtf8("预览: 8"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 8"));
 
-        // Nothing typed: a hint. Nothing was written to the cell all along.
+        // Nothing typed: a hint. Nothing was written to the column all along.
         harness.code()->setPlainText("");
         settle();
-        CHECK(harness.status()->text().startsWith(QString::fromUtf8("输入公式")));
+        CHECK(harness.status()->text().startsWith(QString::fromUtf8("输入列公式")));
         const core::Table* table = fixture.session.model().tableById(fixture.tableId);
-        CHECK(table->cell(fixture.key(0, 2).rowId, fixture.key(0, 2).colId) == nullptr);
+        CHECK_FALSE(table->cols[2].isFormula());
+        CHECK(table->valueAt(1, 2).isEmpty());
+    }
+
+    SECTION("the preview is computed for one data row, as the formula reads that row")
+    {
+        // The rows hold 2 / 3 / "text" / 10 / 20.
+        fixture.put(3, 0, CellValue::number(10));
+        fixture.put(4, 0, CellValue::number(20));
+
+        // A bare column is the column's value in the row being computed.
+        harness.open(2, "A * 2", QRectF(120, 100, 140, 30), 3);
+        CHECK(harness.editor.where().rowPos == 3);
+        CHECK(harness.status()->text() == QString::fromUtf8("第 4 行预览: 结果 = 20"));
+        harness.editor.setPreviewRow(1);
+        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 6"));
+        // A band row is no data row: the preview stays where it was.
+        harness.editor.setPreviewRow(0);
+        CHECK(harness.editor.where().rowPos == 1);
+        harness.editor.setPreviewRow(2);
+        CHECK(harness.status()->text().startsWith(QString::fromUtf8("错误"))); // "text" * 2
+
+        // What a row offset reads for that row is shown before the result.
+        harness.open(2, "A$1 + A", QRectF(120, 100, 140, 30), 4);
+        CHECK(harness.status()->text() == QString::fromUtf8("第 5 行预览: A$1 = 10 -> 结果 = 30"));
     }
 }
 
@@ -178,7 +225,7 @@ TEST_CASE("The formula editor reports its references for the canvas to outline",
     EditorHarness harness(fixture);
     QSignalSpy spy(&harness.editor, &ui::FormulaPopupEditor::referencesChanged);
 
-    harness.open(fixture.key(0, 2), "A1:A3 + ");
+    harness.open(2, "A1:A3 + ");
     std::vector<ui::ReferenceHighlight> highlights = lastHighlights(spy);
     REQUIRE(highlights.size() == 1);
     CHECK(highlights[0].tableId == fixture.tableId);
@@ -214,40 +261,59 @@ TEST_CASE("The formula editor reports its references for the canvas to outline",
     CHECK(highlights[0].range == ui::CellRange{1, 0, 1, 0});
 }
 
-TEST_CASE("The formula editor commits and cancels", "[ui][formula-editor]")
+TEST_CASE("The formula editor commits, cancels and asks to clear", "[ui][formula-editor]")
 {
     Fixture fixture;
     EditorHarness harness(fixture);
     QSignalSpy committed(&harness.editor, &ui::FormulaPopupEditor::committed);
     QSignalSpy cancelled(&harness.editor, &ui::FormulaPopupEditor::cancelled);
+    QSignalSpy cleared(&harness.editor, &ui::FormulaPopupEditor::cleared);
 
-    harness.open(fixture.key(0, 2), "A1 * 3");
+    harness.open(2, "A1 * 3");
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Return);
     REQUIRE(committed.count() == 1);
     CHECK(committed.last().at(0).toString() == "A1 * 3");
     CHECK_FALSE(harness.editor.isEditing());
 
-    harness.open(fixture.key(0, 2), "A1");
+    harness.open(2, "A1");
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Escape);
     CHECK(cancelled.count() == 1);
     CHECK(committed.count() == 1);
     CHECK_FALSE(harness.editor.isEditing());
 
-    harness.open(fixture.key(0, 2), "A1");
+    harness.open(2, "A1");
     QToolButton* accept = harness.editor.findChild<QToolButton*>("formulaAccept");
     REQUIRE(accept != nullptr);
     QTest::mouseClick(accept, Qt::LeftButton);
     CHECK(committed.count() == 2);
     CHECK(committed.last().at(0).toString() == "A1");
 
+    // "清除公式" is offered for a column that has a formula only; it emits
+    // nothing itself, the canvas turns the column back into a data column.
+    QToolButton* clear = harness.editor.findChild<QToolButton*>("formulaClear");
+    REQUIRE(clear != nullptr);
+    harness.open(2, "A1");
+    CHECK_FALSE(clear->isEnabled());
+    QTest::mouseClick(clear, Qt::LeftButton);
+    CHECK(cleared.count() == 0);
+    REQUIRE(fixture.session.execute(std::make_unique<app::SetColumnFormulaCommand>(fixture.column(2), "A1")));
+    harness.open(2, "A1");
+    CHECK(clear->isEnabled());
+    QTest::mouseClick(clear, Qt::LeftButton);
+    REQUIRE(cleared.count() == 1);
+    CHECK(committed.count() == 2);
+    CHECK_FALSE(harness.editor.isEditing());
+    // The column still has its formula: clearing it is the controller's job.
+    CHECK(fixture.session.model().tableById(fixture.tableId)->cols[2].isFormula());
+
     // Shift+Enter makes a new line inside a long formula instead.
-    harness.open(fixture.key(0, 2), "A1 +");
+    harness.open(2, "A1 +");
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Return, Qt::ShiftModifier);
     CHECK(harness.editor.isEditing());
     CHECK(committed.count() == 2);
     CHECK(harness.editor.source().contains('\n'));
 
-    // Losing the focus to the canvas, to pick a cell, commits nothing.
+    // Losing the focus to the canvas, to pick a column or a cell, commits nothing.
     harness.viewport.setFocus();
     application().processEvents();
     CHECK(committed.count() == 2);
@@ -260,7 +326,7 @@ TEST_CASE("The formula editor completes function names and methods", "[ui][formu
     EditorHarness harness(fixture);
     REQUIRE(harness.completion() != nullptr);
 
-    harness.open(fixture.key(0, 2), "");
+    harness.open(2, "");
     QTest::keyClicks(harness.code()->viewport(), "SU");
     application().processEvents();
     CHECK(harness.completion()->isVisible());
@@ -271,7 +337,7 @@ TEST_CASE("The formula editor completes function names and methods", "[ui][formu
     CHECK_FALSE(harness.completion()->isVisible());
 
     // After a dot: the methods of ranges and arrays.
-    harness.open(fixture.key(0, 2), "");
+    harness.open(2, "");
     QTest::keyClicks(harness.code()->viewport(), "A1:A3.su");
     application().processEvents();
     CHECK(harness.completion()->isVisible());
@@ -282,16 +348,16 @@ TEST_CASE("The formula editor completes function names and methods", "[ui][formu
     QTest::keyClicks(harness.code()->viewport(), ")");
     settle();
     INFO(harness.status()->text().toStdString());
-    CHECK(harness.status()->text() == QString::fromUtf8("预览: 5"));
+    CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 5"));
 
     // Nothing is offered inside a string.
-    harness.open(fixture.key(0, 2), "\"");
+    harness.open(2, "\"");
     QTest::keyClicks(harness.code()->viewport(), "SU");
     application().processEvents();
     CHECK_FALSE(harness.completion()->isVisible());
 
     // Escape closes the list and leaves the formula alone.
-    harness.open(fixture.key(0, 2), "");
+    harness.open(2, "");
     QTest::keyClicks(harness.code()->viewport(), "AV");
     application().processEvents();
     CHECK(harness.completion()->isVisible());
@@ -307,7 +373,7 @@ TEST_CASE("Clicking a pill makes its reference the one a canvas pick replaces", 
     EditorHarness harness(fixture);
     QSignalSpy activated(&harness.editor, &ui::FormulaPopupEditor::referenceActivated);
 
-    harness.open(fixture.key(0, 2), "A1:A3 + B2");
+    harness.open(2, "A1:A3 + B2");
     QTextEdit* code = harness.code();
     QTextCursor cursor = code->textCursor();
     cursor.setPosition(2); // inside the first reference

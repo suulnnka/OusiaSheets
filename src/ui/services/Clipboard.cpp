@@ -4,6 +4,7 @@
 
 #include "app/DocumentSession.h"
 #include "app/commands/Commands.h"
+#include "app/commands/ObjectCopy.h"
 #include "core/model/QueryTable.h"
 #include "core/model/Style.h"
 #include "core/model/Table.h"
@@ -68,7 +69,7 @@ core::Json cellValueToJson(const core::CellValue& value)
 {
     switch (value.type()) {
     case core::CellValueType::Empty:
-    case core::CellValueType::Formula:
+    case core::CellValueType::Computed:
         return core::Json(nullptr);
     case core::CellValueType::Number:
     case core::CellValueType::DateTime: {
@@ -304,13 +305,17 @@ bool ClipboardService::copyCells(core::EntityId tableId, const CellRange& range,
 
     // The internal format: range size, source place and one record per
     // non-empty cell, with style and format as content JSON (a paste into
-    // another document re-interns them; pool ids never travel).
+    // another document re-interns them; pool ids never travel). A formula
+    // column's data rows travel as the values they show. Whole columns carry
+    // their column formulas along (doc 01 section 4).
+    const bool wholeColumns = cells.row1 == 0 && cells.row2 == grid->rowCount() - 1 && model.tableById(tableId) != nullptr;
     core::Json payload = core::Json::object();
     payload["rows"] = cells.rowCount();
     payload["cols"] = cells.colCount();
     payload["tableId"] = static_cast<std::int64_t>(tableId);
     payload["row1"] = cells.row1;
     payload["col1"] = cells.col1;
+    payload["wholeColumns"] = wholeColumns;
     core::Json cellRecords = core::Json::array();
     for (int row = cells.row1; row <= cells.row2; ++row) {
         for (int col = cells.col1; col <= cells.col2; ++col) {
@@ -330,19 +335,13 @@ bool ClipboardService::copyCells(core::EntityId tableId, const CellRange& range,
                 formatId = grid->formatIdAt(row, col);
             }
             const bool hasValue = !value.isEmpty();
-            const bool isFormula = cell != nullptr && cell->isFormula();
             if (!hasValue && styleId == 0 && formatId == 0) {
                 continue; // a blank cell is nothing to copy
             }
             core::Json record = core::Json::object();
             record["row"] = row - cells.row1;
             record["col"] = col - cells.col1;
-            if (isFormula) {
-                record["formula"] = cell->formula; // the source without the leading '='
-                if (!cell->formulaIr.empty()) {
-                    record["ir"] = cell->formulaIr;
-                }
-            } else if (hasValue) {
+            if (hasValue) {
                 record["value"] = cellValueToJson(value);
             }
             if (styleId != 0) {
@@ -359,6 +358,27 @@ bool ClipboardService::copyCells(core::EntityId tableId, const CellRange& range,
         }
     }
     payload["cells"] = std::move(cellRecords);
+
+    // Every copied column, so that a paste knows which target columns become
+    // formula columns and which become data columns again.
+    if (wholeColumns) {
+        const core::Table& table = *model.tableById(tableId);
+        core::Json columns = core::Json::array();
+        for (int col = cells.col1; col <= cells.col2; ++col) {
+            const core::Table::Column& column = table.cols[static_cast<std::size_t>(col)];
+            core::Json record = core::Json::object();
+            record["col"] = col - cells.col1;
+            record["colId"] = static_cast<std::int64_t>(column.id);
+            if (column.isFormula()) {
+                record["source"] = column.formulaSource;
+                if (!column.formulaIr.empty()) {
+                    record["ir"] = column.formulaIr;
+                }
+            }
+            columns.push_back(std::move(record));
+        }
+        payload["columns"] = std::move(columns);
+    }
 
     auto* mime = new QMimeData;
     const std::string dumped = payload.dump();
@@ -377,17 +397,33 @@ bool ClipboardService::copyCells(core::EntityId tableId, const CellRange& range,
         std::vector<std::pair<core::CellKey, core::CellValue>> emptied;
         for (int row = cells.row1; row <= cells.row2; ++row) {
             for (int col = cells.col1; col <= cells.col2; ++col) {
+                // What a formula column computes stays: its formula makes it.
+                if (table->isComputed(row, col)) {
+                    continue;
+                }
                 const core::Cell* cell = storedCell(*table, row, col);
                 if (cell != nullptr && !cell->value.isEmpty()) {
-                    // EditCellsCommand also unregisters a formula and keeps
-                    // the style, exactly what a cut wants.
+                    // EditCellsCommand keeps the style, exactly what a cut wants.
                     emptied.emplace_back(core::CellKey{tableId, table->rowIdAt(row), table->colIdAt(col)},
                         core::CellValue{});
                 }
             }
         }
-        if (!emptied.empty()
-            && !session.execute(std::make_unique<app::EditCellsCommand>(std::move(emptied)))) {
+        auto group = std::make_unique<GroupCommand>(tr("剪切单元格").toStdString());
+        if (!emptied.empty()) {
+            group->add(std::make_unique<app::EditCellsCommand>(std::move(emptied)));
+        }
+        // A formula column that is cut whole loses its formula with its
+        // look: the paste puts both where the column goes.
+        if (wholeColumns) {
+            for (int col = cells.col1; col <= cells.col2; ++col) {
+                if (table->cols[static_cast<std::size_t>(col)].isFormula()) {
+                    group->add(std::make_unique<app::SetColumnFormulaCommand>(
+                        core::ColumnKey{tableId, table->colIdAt(col)}, std::string()));
+                }
+            }
+        }
+        if (group->size() != 0 && !session.execute(std::move(group))) {
             emit failed(tr("无法剪切这些单元格"));
             return false;
         }
@@ -428,14 +464,41 @@ bool ClipboardService::pasteCells(core::EntityId tableId, int row, int col)
         }
         const core::Json& payload = *parsed;
         const auto sourceTableId = static_cast<core::EntityId>(payload["tableId"].toInt());
-        const int sourceRow1 = static_cast<int>(payload["row1"].toInt());
-        const int sourceCol1 = static_cast<int>(payload["col1"].toInt());
         const core::Json& records = payload["cells"];
 
         std::vector<std::pair<core::CellKey, core::CellValue>> edits;
-        std::vector<std::pair<core::CellKey, std::string>> validFormulas;
-        std::vector<std::pair<core::CellKey, std::string>> brokenFormulas;
         std::vector<StyleBatch> styleBatches;
+
+        // Whole columns were copied: the column formulas come along. A source
+        // column with a formula makes its target column a formula column, one
+        // without makes it a data column again (doc 01 section 4).
+        std::unordered_map<int, bool> formulaAfter; // target column -> has a formula once pasted
+        if (payload["wholeColumns"].toBool()) {
+            for (const core::Json& column : payload["columns"].elements()) {
+                const int targetCol = col + static_cast<int>(column["col"].toInt());
+                if (targetCol < 0 || targetCol >= table->colCount()) {
+                    continue;
+                }
+                std::string source = column["source"].toString();
+                if (!source.empty()) {
+                    // The references follow the move by the same column
+                    // distance; the source is rendered as they read here.
+                    if (const core::Json* irJson = column.find("ir"); irJson != nullptr && irJson->isString()) {
+                        if (const auto ir = formula::FormulaIr::parse(irJson->toString())) {
+                            const formula::Location where{tableId, table->firstBodyRow(), targetCol};
+                            source = formula::FormulaCompiler::renderSource(model,
+                                formula::FormulaCompiler::shifted(model, *ir,
+                                    core::ColumnKey{sourceTableId, static_cast<core::EntityId>(column["colId"].toInt())},
+                                    core::ColumnKey{tableId, table->colIdAt(targetCol)}),
+                                where);
+                        }
+                    }
+                }
+                formulaAfter[targetCol] = !source.empty();
+                group->add(std::make_unique<app::SetColumnFormulaCommand>(
+                    core::ColumnKey{tableId, table->colIdAt(targetCol)}, source, /*allowInvalid=*/true));
+            }
+        }
 
         for (const core::Json& record : records.elements()) {
             const int sourceRow = static_cast<int>(record["row"].toInt());
@@ -448,30 +511,15 @@ bool ClipboardService::pasteCells(core::EntityId tableId, int row, int col)
             }
             const core::CellKey key{tableId, table->rowIdAt(targetRow), table->colIdAt(targetCol)};
 
-            if (record.contains("formula")) {
-                // Shift the compiled references to the new place, then render
-                // the source the shifted formula reads here ("C2*2" where it
-                // read "A2*2" two columns to the left).
-                std::string source = record["formula"].toString();
-                if (const core::Json* irJson = record.find("ir"); irJson != nullptr && irJson->isString()) {
-                    if (const auto ir = formula::FormulaIr::parse(irJson->toString())) {
-                        const formula::Location from{sourceTableId, sourceRow1 + sourceRow, sourceCol1 + sourceCol};
-                        const formula::Location to{tableId, targetRow, targetCol};
-                        source = formula::FormulaCompiler::renderSource(model,
-                            formula::FormulaCompiler::shifted(model, *ir, from, to), to);
-                    }
+            // A data row whose value a column formula computes — the column's
+            // own, or the one the paste just gave it — is not written.
+            const auto after = formulaAfter.find(targetCol);
+            const bool computed = table->isBodyRow(targetRow)
+                && (after != formulaAfter.end() ? after->second : table->isFormulaColumn(targetCol));
+            if (!computed) {
+                if (const core::Json* valueJson = record.find("value"); valueJson != nullptr) {
+                    edits.emplace_back(key, cellValueFromJson(*valueJson));
                 }
-                // A formula that does not compile here is kept in place as
-                // #SYNTAX!-showing text instead of refusing the whole paste.
-                const bool compiles =
-                    session.formulas().compile(formula::Location{tableId, targetRow, targetCol}, source).ok;
-                if (compiles) {
-                    validFormulas.emplace_back(key, source);
-                } else {
-                    brokenFormulas.emplace_back(key, source);
-                }
-            } else if (const core::Json* valueJson = record.find("value"); valueJson != nullptr) {
-                edits.emplace_back(key, cellValueFromJson(*valueJson));
             }
 
             std::int32_t styleId = 0;
@@ -488,21 +536,16 @@ bool ClipboardService::pasteCells(core::EntityId tableId, int row, int col)
         if (!edits.empty()) {
             group->add(std::make_unique<app::EditCellsCommand>(std::move(edits)));
         }
-        if (!validFormulas.empty()) {
-            group->add(std::make_unique<app::SetFormulasCommand>(std::move(validFormulas), false));
-        }
-        if (!brokenFormulas.empty()) {
-            group->add(std::make_unique<app::SetFormulasCommand>(std::move(brokenFormulas), true));
-        }
         for (auto& batch : styleBatches) {
             group->add(
                 std::make_unique<app::SetCellStylesCommand>(std::move(batch.keys), batch.styleId, batch.formatId));
         }
     } else if (mime->hasText()) {
         // ---- rectangular text (TSV or one field per line) -----------------------------------
+        // Values only: a formula is a property of a column, which text cannot
+        // carry (doc 01 section 4).
         const std::vector<std::vector<std::string>> rows = tableFromText(mime->text().toStdString());
         std::vector<std::pair<core::CellKey, core::CellValue>> edits;
-        std::vector<std::pair<core::CellKey, std::string>> formulas;
         std::vector<StyleBatch> styleBatches;
         const std::int32_t percentFormatId
             = model.internFormat(core::CellFormat::defaultsFor(core::FormatKind::Percent));
@@ -517,10 +560,6 @@ bool ClipboardService::pasteCells(core::EntityId tableId, int row, int col)
                 }
                 const core::CellKey key{tableId, table->rowIdAt(targetRow), table->colIdAt(targetCol)};
                 const std::string& field = rows[r][c];
-                if (const std::optional<std::string> formulaSource = core::formulaSourceOf(field)) {
-                    formulas.emplace_back(key, *formulaSource);
-                    continue;
-                }
                 // Every field reads like typed input under the target's format.
                 const core::ParsedInput parsed = core::parseCellInput(field, currentFormat(model, *table, key));
                 edits.emplace_back(key, parsed.value);
@@ -531,9 +570,6 @@ bool ClipboardService::pasteCells(core::EntityId tableId, int row, int col)
         }
         if (!edits.empty()) {
             group->add(std::make_unique<app::EditCellsCommand>(std::move(edits)));
-        }
-        if (!formulas.empty()) {
-            group->add(std::make_unique<app::SetFormulasCommand>(std::move(formulas), false));
         }
         for (auto& batch : styleBatches) {
             group->add(
@@ -635,8 +671,8 @@ bool ClipboardService::pasteObjects(core::EntityId sheetId, double offsetX, doub
     }
 
     // The objects of the clipboard go together (app::copyObject): each paste
-    // becomes new objects under new ids, and the formulas and charts of the
-    // copies read the copies when what they read was copied along.
+    // becomes new objects under new ids, and the column formulas and charts of
+    // the copies read the copies when what they read was copied along.
     auto group = std::make_unique<GroupCommand>(tr("粘贴对象").toStdString());
     app::CopyIds ids(model);
     for (const std::unique_ptr<core::CanvasObject>& clone : mine.objectClones) {
@@ -646,7 +682,7 @@ bool ClipboardService::pasteObjects(core::EntityId sheetId, double offsetX, doub
         app::ObjectCopy copy = app::copyObject(model, *clone, sheetId, ids);
         const core::Rect bounds = copy.object->bounds();
         copy.object->setBounds(core::Rect{bounds.x + offsetX, bounds.y + offsetY, bounds.width, bounds.height});
-        group->add(std::make_unique<app::AddObjectCommand>(std::move(copy.object), std::move(copy.formulas)));
+        group->add(std::make_unique<app::AddObjectCommand>(std::move(copy.object)));
     }
     if (!session.execute(std::move(group))) {
         emit failed(tr("无法粘贴对象"));

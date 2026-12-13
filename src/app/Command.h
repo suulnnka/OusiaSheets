@@ -31,9 +31,9 @@ struct CommandContext {
 // persists them.
 //
 // A command changes the model only through DocumentModel, so that every
-// change is reported; formulas are installed through FormulaEngine::setFormula
-// and removed through unregisterCell. It needs no knowledge of files, the
-// dependency graph or recalculation.
+// change is reported; a column's formula is installed through
+// FormulaEngine::setColumnFormula and removed through clearColumnFormula. A
+// command needs no knowledge of files, the dependency graph or recalculation.
 class ICommand {
 public:
     virtual ~ICommand() = default;

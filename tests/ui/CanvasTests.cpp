@@ -403,7 +403,7 @@ TEST_CASE("double-click starts an edit", "[canvas][editing]")
     f.area.finishEditing(false);
 }
 
-TEST_CASE("typing = opens the formula editor and committing stores the formula", "[canvas][editing][formula]")
+TEST_CASE("typing = opens the column formula editor and committing stores the formula", "[canvas][editing][formula]")
 {
     Fixture f;
     f.putValue(1, 0, "5");
@@ -411,32 +411,122 @@ TEST_CASE("typing = opens the formula editor and committing stores the formula",
     QTest::keyClicks(f.view()->viewport(), "=");
     QApplication::processEvents();
 
+    // The editor edits the column of the cell, not the cell.
     FormulaPopupEditor* editor = f.formulaEditor();
-    if (editor == nullptr || !editor->isEditing()) {
-        SKIP("FormulaPopupEditor did not open; the editor is being written concurrently");
-    }
+    REQUIRE(editor != nullptr);
+    REQUIRE(editor->isEditing());
+    CHECK(editor->column() == ColumnKey{f.tableId, f.table().colIdAt(1)});
+    CHECK(editor->where().rowPos == 1);
+    CHECK(f.area.isEditing());
 
     QWidget* focus = QApplication::focusWidget();
-    if (focus == nullptr) {
-        SKIP("the formula editor took no focus yet");
-    }
+    REQUIRE(focus != nullptr);
     QTest::keyClicks(focus, "A2 + 1");
     QApplication::processEvents();
-    if (!editor->source().contains("A2")) {
-        SKIP("the formula editor is not functional yet (source does not echo typing)");
-    }
+    CHECK(editor->source() == "A2 + 1");
 
-    // Commit: the editor's ✓ would emit committed; emit it directly so the
-    // test does not depend on the panel's internals.
+    // Commit: ✓ or Enter emits committed; emit it directly so the test does
+    // not depend on the panel's internals.
     emit editor->committed(editor->source());
     QApplication::processEvents();
 
-    const Cell* stored = f.cell(1, 1);
-    REQUIRE(stored != nullptr);
-    CHECK(stored->isFormula());
-    CHECK(stored->formula == "A2 + 1");
-    CHECK(stored->cached.type() == CellValueType::Number);
-    CHECK(stored->cached.number() == Catch::Approx(6.0));
+    // The column has the formula; each data row of it shows what it computes.
+    CHECK(f.table().cols[1].isFormula());
+    CHECK(f.table().cols[1].formulaSource == "A2 + 1");
+    for (int row = 1; row < f.table().rowCount(); ++row) {
+        CHECK(f.table().isComputed(row, 1));
+        CHECK(f.table().valueAt(row, 1).number() == Catch::Approx(6.0));
+    }
+    CHECK_FALSE(f.table().isComputed(0, 1)); // the header row is an ordinary cell
+    CHECK_FALSE(f.area.isEditing());
+}
+
+TEST_CASE("the data rows of a formula column edit the formula of the column, not the cell", "[canvas][editing][formula]")
+{
+    Fixture f;
+    const ColumnKey column{f.tableId, f.table().colIdAt(1)};
+    REQUIRE(f.session.execute(std::make_unique<app::SetColumnFormulaCommand>(column, "A * 2")));
+    f.putValue(1, 0, "2");
+    CHECK(f.table().valueAt(1, 1).number() == Catch::Approx(4.0));
+
+    int messages = 0;
+    QObject::connect(&f.area, &CanvasArea::messageRaised, [&messages](const QString&) { ++messages; });
+
+    // A character typed on a computed cell changes nothing, and says why.
+    f.clickCell(2, 1);
+    QTest::keyClicks(f.view()->viewport(), "7");
+    QApplication::processEvents();
+    CHECK(messages == 1);
+    CHECK_FALSE(f.area.isEditing());
+    CHECK(f.table().valueAt(2, 1).number() == Catch::Approx(0.0)); // an empty A3, times two
+
+    // Delete leaves what the formula computes.
+    f.clickCell(1, 1);
+    QTest::keyClick(f.view()->viewport(), Qt::Key_Delete);
+    QApplication::processEvents();
+    CHECK(f.table().valueAt(1, 1).number() == Catch::Approx(4.0));
+    CHECK(f.table().cols[1].isFormula());
+
+    // "=" goes on in the formula of the column, with what the column has;
+    // the preview is computed for the row the user is on.
+    f.clickCell(2, 1);
+    QTest::keyClicks(f.view()->viewport(), "=");
+    QApplication::processEvents();
+    FormulaPopupEditor* editor = f.formulaEditor();
+    REQUIRE(editor != nullptr);
+    REQUIRE(editor->isEditing());
+    CHECK(editor->column() == column);
+    CHECK(editor->source() == "A * 2");
+    CHECK(editor->where().rowPos == 2);
+    QWidget* focus = QApplication::focusWidget();
+    REQUIRE(focus != nullptr);
+    QTest::keyClick(focus, Qt::Key_Escape);
+    QApplication::processEvents();
+    CHECK_FALSE(f.area.isEditing());
+    CHECK(f.table().cols[1].formulaSource == "A * 2"); // cancelled: nothing changed
+
+    // F2 opens the same editor.
+    QTest::keyClick(f.view()->viewport(), Qt::Key_F2);
+    QApplication::processEvents();
+    CHECK(editor->isEditing());
+    CHECK(editor->source() == "A * 2");
+    f.area.finishEditing(false);
+    QApplication::processEvents();
+    CHECK_FALSE(f.area.isEditing());
+}
+
+TEST_CASE("the fx badge of a formula column opens the formula of that column", "[canvas][formula]")
+{
+    Fixture f;
+    const ColumnKey column{f.tableId, f.table().colIdAt(1)};
+    REQUIRE(f.session.execute(std::make_unique<app::SetColumnFormulaCommand>(column, "A * 2")));
+
+    // The badge sits in the strip cell at the top of the column, which the
+    // table shows once it is active.
+    f.clickCell(1, 0);
+    const QPoint badge = f.view()->mapFromScene(f.item()->mapToScene(f.item()->formulaBadgeRect(1).center()));
+    QTest::mouseClick(f.view()->viewport(), Qt::LeftButton, Qt::NoModifier, badge);
+    QApplication::processEvents();
+
+    FormulaPopupEditor* editor = f.formulaEditor();
+    REQUIRE(editor != nullptr);
+    CHECK(editor->isEditing());
+    CHECK(editor->column() == column);
+    CHECK(editor->source() == "A * 2");
+    // The selection shows the whole column being edited.
+    REQUIRE(f.area.selection().cells.has_value());
+    CHECK(f.area.selection().cells->col1 == 1);
+    CHECK(f.area.selection().cells->col2 == 1);
+    CHECK(f.area.selection().cells->row1 == 0);
+    CHECK(f.area.selection().cells->row2 == f.table().rowCount() - 1);
+
+    // "清除公式" turns the column back into a data column.
+    QToolButton* clear = editor->findChild<QToolButton*>("formulaClear");
+    REQUIRE(clear != nullptr);
+    REQUIRE(clear->isEnabled());
+    QTest::mouseClick(clear, Qt::LeftButton);
+    QApplication::processEvents();
+    CHECK_FALSE(f.table().cols[1].isFormula());
     CHECK_FALSE(f.area.isEditing());
 }
 
@@ -595,26 +685,36 @@ TEST_CASE("the autofill handle continues a numeric series", "[canvas][autofill]"
     CHECK(fourth->value.number() == Catch::Approx(4.0));
 }
 
-TEST_CASE("the autofill handle shifts formula references", "[canvas][autofill]")
+TEST_CASE("the autofill handle fills data columns and leaves formula columns to their formula", "[canvas][autofill]")
 {
     Fixture f;
+    const ColumnKey column{f.tableId, f.table().colIdAt(1)};
+    REQUIRE(f.session.execute(std::make_unique<app::SetColumnFormulaCommand>(column, "A * 2")));
     f.putValue(1, 0, "2");
-    f.putValue(2, 0, "=A2*2");
-    REQUIRE(f.cell(2, 0) != nullptr);
-    CHECK(f.cell(2, 0)->cached.number() == Catch::Approx(4.0));
+    CHECK(f.table().valueAt(1, 1).number() == Catch::Approx(4.0));
 
-    f.clickCell(2, 0);
-    const CellRange one{2, 0, 2, 0};
+    // Down the data column: the series goes on, and the formula column
+    // computes what the new row holds.
+    f.clickCell(1, 0);
+    const CellRange one{1, 0, 1, 0};
     const QPointF handle = f.item()->mapToScene(f.item()->rangeRect(one).bottomRight());
-    dragViewport(f, f.view()->mapFromScene(handle), f.cellPoint(3, 0));
+    dragViewport(f, f.view()->mapFromScene(handle), f.cellPoint(2, 0));
+    CHECK(f.table().valueAt(2, 0).number() == Catch::Approx(2.0));
+    CHECK(f.table().valueAt(2, 1).number() == Catch::Approx(4.0));
+    CHECK(f.table().isComputed(2, 1));
 
-    const Cell* filled = f.cell(3, 0);
-    REQUIRE(filled != nullptr);
-    CHECK(filled->isFormula());
-    CHECK(filled->formula == "A3*2");
-    CHECK(filled->cached.number() == Catch::Approx(8.0));
+    // Across into the formula column: its data rows are the formula's, so
+    // nothing is written there; they show what the formula computes.
+    f.clickCell(1, 0);
+    f.clickCell(2, 0, Qt::ShiftModifier);
+    REQUIRE(f.area.selection().cells.has_value());
+    const CellRange seed = f.area.selection().cells->normalized();
+    const QPointF corner = f.item()->mapToScene(f.item()->rangeRect(seed).bottomRight());
+    dragViewport(f, f.view()->mapFromScene(corner), f.cellPoint(2, 1));
+    CHECK(f.table().cols[1].formulaSource == "A * 2");
+    CHECK(f.table().valueAt(1, 1).number() == Catch::Approx(4.0));
+    CHECK(f.table().valueAt(2, 1).number() == Catch::Approx(4.0));
 }
-
 // ---- cell controls -------------------------------------------------------------------------
 
 TEST_CASE("clicking a checkbox toggles the value", "[canvas][controls]")

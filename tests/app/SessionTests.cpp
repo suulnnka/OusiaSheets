@@ -7,6 +7,7 @@
 
 #include "app/DocumentSession.h"
 #include "app/commands/Commands.h"
+#include "app/commands/ObjectCopy.h"
 
 #include "core/model/Document.h"
 #include "core/model/Grid.h"
@@ -231,50 +232,12 @@ private:
     std::optional<core::Cell> previous_;
 };
 
-// Installs a formula in one cell (or replaces one that was there).
-class InstallFormulaCommand : public ICommand {
-public:
-    InstallFormulaCommand(core::CellKey key, std::string source)
-        : key_(key)
-        , source_(std::move(source))
-    {
-    }
-
-    std::string label() const override { return "安装公式"; }
-
-    bool execute(CommandContext& ctx, std::string& error) override
-    {
-        const core::Table* table = ctx.model.tableById(key_.tableId);
-        if (table == nullptr || table->rowPos(key_.rowId) < 0 || table->colPos(key_.colId) < 0) {
-            error = "单元格不存在";
-            return false;
-        }
-        const core::Cell* cell = table->cell(key_.rowId, key_.colId);
-        previous_ = cell != nullptr ? std::optional<core::Cell>(*cell) : std::nullopt;
-        std::string compileError;
-        if (!ctx.formulaEngine.setFormula(key_, source_, &compileError)) {
-            error = compileError;
-            return false;
-        }
-        return true;
-    }
-
-    void undo(CommandContext& ctx) override
-    {
-        core::Cell& cell = ctx.model.cellAt(key_.tableId, key_.rowId, key_.colId);
-        cell = previous_.value_or(core::Cell{});
-        if (cell.isFormula()) {
-            ctx.formulaEngine.registerCell(key_);
-        } else {
-            ctx.formulaEngine.unregisterCell(key_);
-        }
-    }
-
-private:
-    core::CellKey key_;
-    std::string source_;
-    std::optional<core::Cell> previous_;
-};
+// Gives a column its formula the way the column formula editor does: the
+// command compiles the source, and the session recomputes the column.
+std::unique_ptr<ICommand> columnFormula(const core::Table& t, int col, std::string source)
+{
+    return std::make_unique<app::SetColumnFormulaCommand>(core::ColumnKey{t.id(), t.colIdAt(col)}, std::move(source));
+}
 
 // Inserts rows above a position.
 class InsertRowsTestCommand : public ICommand {
@@ -640,7 +603,7 @@ TEST_CASE("Copies of tables and sheets keep their own rows in the file", "[app][
         app::CopyIds ids(f.session.model());
         app::ObjectCopy copy = app::copyObject(f.session.model(), t, sheetId, ids);
         const core::EntityId copyId = copy.object->id();
-        REQUIRE(f.execute(std::make_unique<app::AddObjectCommand>(std::move(copy.object), std::move(copy.formulas))));
+        REQUIRE(f.execute(std::make_unique<app::AddObjectCommand>(std::move(copy.object))));
         REQUIRE(f.session.model().tableById(copyId) != nullptr);
     }
     // And a copy of the whole sheet.
@@ -692,29 +655,41 @@ TEST_CASE("The coordinator computes and maintains formulas", "[app][session][rec
 
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 0, 0), core::CellValue::number(3))));
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 1, 0), core::CellValue::number(4))));
-    REQUIRE(f.execute(std::make_unique<InstallFormulaCommand>(f.key(t, 2, 0), "A1 + A2")));
-    CHECK(isNumber(f.value(t, 2, 0), 7)); // computed inside the unit of work, without a manual recalc
+    REQUIRE(f.execute(columnFormula(t, 1, "A1 + A2")));
+    CHECK(isNumber(f.value(t, 2, 1), 7)); // computed inside the unit of work, without a manual recalc
+    CHECK(t.isComputed(2, 1));
+    CHECK(t.cols[1].isFormula());
 
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 0, 0), core::CellValue::number(10))));
-    CHECK(isNumber(f.value(t, 2, 0), 14));
+    CHECK(isNumber(f.value(t, 2, 1), 14));
 
     REQUIRE(f.session.undo());
     CHECK(isNumber(f.value(t, 0, 0), 3));
-    CHECK(isNumber(f.value(t, 2, 0), 7));
+    CHECK(isNumber(f.value(t, 2, 1), 7));
 
-    // Inserting two rows above rewrites the displayed source and keeps the value.
+    // The undo of the formula makes its column a data column again, empty.
+    REQUIRE(f.session.undo());
+    CHECK_FALSE(t.cols[1].isFormula());
+    CHECK(t.valueAt(2, 1).isEmpty());
+    REQUIRE(f.session.redo());
+    CHECK(isNumber(f.value(t, 2, 1), 7));
+    REQUIRE(f.session.undo());
+    CHECK(isNumber(f.value(t, 0, 0), 3));
+    REQUIRE(f.session.redo());
+
+    // Inserting two rows above rewrites the displayed source and keeps the
+    // value: the reference follows the row it names.
     REQUIRE(f.execute(std::make_unique<InsertRowsTestCommand>(t.id(), 0, 2)));
-    const core::Cell* moved = t.cell(t.rowIdAt(4), t.colIdAt(0));
-    REQUIRE(moved != nullptr);
-    CHECK(moved->formula == "A3 + A4");
-    CHECK(isNumber(f.value(t, 4, 0), 7));
+    CHECK(t.cols[1].formulaSource == "A3 + A4");
+    CHECK(isNumber(f.value(t, 4, 1), 7));
+    CHECK(f.session.formulas().renderSource(core::ColumnKey{t.id(), t.colIdAt(1)}) == "A3 + A4");
 
     // A formula in another table reads the starter table; removing it turns #REF!.
     auto addTable = std::make_unique<AddTableTestCommand>(f.sheetId(), "结果", 3, 2);
     AddTableTestCommand* addTablePtr = addTable.get();
     REQUIRE(f.execute(std::move(addTable)));
     core::Table& other = *f.session.model().tableById(addTablePtr->tableId());
-    REQUIRE(f.execute(std::make_unique<InstallFormulaCommand>(f.key(other, 1, 0), "表格::A4")));
+    REQUIRE(f.execute(columnFormula(other, 0, "表格::A4")));
     CHECK(isNumber(f.value(other, 1, 0), 4));
 
     const core::EntityId starterId = t.id(); // the table dies with the command below
@@ -736,8 +711,8 @@ TEST_CASE("Script modules load, break and heal formulas", "[app][session][script
     CHECK(f.observer.messageCount == 0);
 
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 0, 0), core::CellValue::number(21))));
-    REQUIRE(f.execute(std::make_unique<InstallFormulaCommand>(f.key(t, 0, 1), "twice(A1)")));
-    CHECK(isNumber(f.value(t, 0, 1), 42));
+    REQUIRE(f.execute(columnFormula(t, 1, "twice(A1)")));
+    CHECK(isNumber(f.value(t, 1, 1), 42)); // every data row of column B; the header row is not one
 
     // A module that does not compile is reported once and its caller turns #NAME!.
     core::CustomFunction broken = module;
@@ -745,16 +720,16 @@ TEST_CASE("Script modules load, break and heal formulas", "[app][session][script
     REQUIRE(f.execute(std::make_unique<SetScriptsTestCommand>(std::vector<core::CustomFunction>{broken})));
     CHECK(f.observer.messageCount == 1);
     CHECK(f.observer.lastMessage.startsWith("脚本模块加载失败："));
-    CHECK(isError(f.value(t, 0, 1), core::ErrorCode::Name));
+    CHECK(isError(f.value(t, 1, 1), core::ErrorCode::Name));
 
     // Replacing the module recomputes the caller.
     REQUIRE(f.execute(std::make_unique<SetScriptsTestCommand>(std::vector<core::CustomFunction>{module})));
     CHECK(f.observer.messageCount == 1);
-    CHECK(isNumber(f.value(t, 0, 1), 42));
+    CHECK(isNumber(f.value(t, 1, 1), 42));
 
     // Undo puts the broken library back and the formula fails again.
     REQUIRE(f.session.undo());
-    CHECK(isError(f.value(t, 0, 1), core::ErrorCode::Name));
+    CHECK(isError(f.value(t, 1, 1), core::ErrorCode::Name));
 }
 
 TEST_CASE("Query tables aggregate through the SQL engine", "[app][session][sql]")
@@ -768,7 +743,7 @@ TEST_CASE("Query tables aggregate through the SQL engine", "[app][session][sql]"
     AddTableTestCommand* addTablePtr = addTable.get();
     REQUIRE(f.execute(std::move(addTable)));
     core::Table& other = *f.session.model().tableById(addTablePtr->tableId());
-    REQUIRE(f.execute(std::make_unique<InstallFormulaCommand>(f.key(other, 1, 0), "汇总::A2")));
+    REQUIRE(f.execute(columnFormula(other, 0, "汇总::A2")));
     CHECK(isNumber(f.value(other, 1, 0), 60));
 
     // Editing a source cell refreshes the query table and its reader.
@@ -783,7 +758,7 @@ TEST_CASE("Query tables aggregate through the SQL engine", "[app][session][sql]"
     // A reader inside the table the statement reads can never settle: the
     // moment it joins the graph the whole loop is marked and the query table
     // shows #SQL_CYCLE!, while its reader holds the cycle error.
-    REQUIRE(f.execute(std::make_unique<InstallFormulaCommand>(f.key(t, 1, 1), "汇总::A2")));
+    REQUIRE(f.execute(columnFormula(t, 1, "汇总::A2")));
     CHECK(query->lastError == "#SQL_CYCLE!");
     CHECK(query->result.empty());
     CHECK(isError(f.value(t, 1, 1), core::ErrorCode::Cycle));
@@ -799,8 +774,8 @@ TEST_CASE("Deferred recalculation runs in slices", "[app][session][recalc][slice
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 1, 0), core::CellValue::number(4))));
     REQUIRE(f.session.saveAs(f.dir.file("切片.ousia").string()));
 
-    REQUIRE(f.execute(std::make_unique<InstallFormulaCommand>(f.key(t, 2, 0), "A1 + A2")));
-    CHECK(f.value(t, 2, 0).isEmpty()); // a zero budget defers every node
+    REQUIRE(f.execute(columnFormula(t, 1, "A1 + A2")));
+    CHECK(f.value(t, 2, 1).isEmpty()); // a zero budget defers every node
     CHECK(f.session.isRecalculating());
     CHECK(f.observer.recalculationChangedCount == 1);
     CHECK(f.observer.lastPending);
@@ -808,7 +783,7 @@ TEST_CASE("Deferred recalculation runs in slices", "[app][session][recalc][slice
     const int announcedBefore = f.observer.documentChangedCount;
     pumpRecalculation(f.session);
     REQUIRE_FALSE(f.session.isRecalculating());
-    CHECK(isNumber(f.value(t, 2, 0), 7));
+    CHECK(isNumber(f.value(t, 2, 1), 7));
     CHECK(f.observer.documentChangedCount > announcedBefore); // the slice was announced
     CHECK(f.observer.recalculationChangedCount == 2);
     CHECK_FALSE(f.observer.lastPending);
@@ -820,18 +795,17 @@ TEST_CASE("Deferred recalculation runs in slices", "[app][session][recalc][slice
         REQUIRE(disk.open(f.dir.file("切片.ousia"), diskModel).ok);
         const auto* diskTable = dynamic_cast<const core::Table*>(diskModel.grids().front());
         REQUIRE(diskTable != nullptr);
-        const core::Cell* cell = diskTable->cell(diskTable->rowIdAt(2), diskTable->colIdAt(0));
-        REQUIRE(cell != nullptr);
-        CHECK(isNumber(cell->cached, 7));
+        CHECK(isNumber(diskTable->valueAt(2, 1), 7)); // the result, stored with the document
+        REQUIRE(diskTable->cols[1].isFormula());
     }
 
     // Cancelling keeps the stale value and drops the waiting work.
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 0, 0), core::CellValue::number(10))));
     CHECK(f.session.isRecalculating());
-    CHECK(isNumber(f.value(t, 2, 0), 7)); // still the previous result
+    CHECK(isNumber(f.value(t, 2, 1), 7)); // still the previous result
     f.session.cancelRecalculation();
     CHECK_FALSE(f.session.isRecalculating());
-    CHECK(isNumber(f.value(t, 2, 0), 7));
+    CHECK(isNumber(f.value(t, 2, 1), 7));
     CHECK_FALSE(f.observer.lastPending);
 }
 

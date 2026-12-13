@@ -43,6 +43,11 @@ struct RichDoc {
     std::int32_t percentFormat = 0;
     std::string imageBytes;
     std::string imageSha;
+    // The two formula columns of table A and what they hold.
+    EntityId formulaCol = 0;
+    EntityId failingCol = 0;
+    std::string formulaIr;
+    std::string failingIr;
 
     RichDoc()
     {
@@ -75,8 +80,8 @@ void buildRichDocument(RichDoc& doc)
     percentOptions.thousandsSep = false;
     doc.percentFormat = model.internFormat(core::CellFormat::of(core::FormatKind::Percent, percentOptions));
 
-    // Table A: header/footer bands, every literal value type, formulas.
-    auto& table = model.addTable(doc.sheet1, "预算", 40.0, 60.0, 8, 4);
+    // Table A: header/footer bands, every literal value type, two formula columns.
+    auto& table = model.addTable(doc.sheet1, "预算", 40.0, 60.0, 8, 6);
     doc.tableA = table.id();
     core::Table::Options options;
     options.headerRows = 2;
@@ -104,6 +109,8 @@ void buildRichDocument(RichDoc& doc)
     setCell(0, 1, core::CellValue::text("数量"));
     setCell(0, 2, core::CellValue::text("单价"));
     setCell(0, 3, core::CellValue::text("小计"));
+    setCell(0, 4, core::CellValue::text("税额"));
+    setCell(0, 5, core::CellValue::text("校验"));
     setCell(1, 0, core::CellValue::text("分类"));
     // Body row 2: strings and numbers.
     setCell(2, 0, core::CellValue::text("文具"));
@@ -120,32 +127,26 @@ void buildRichDocument(RichDoc& doc)
     setCell(4, 1, core::CellValue::json(R"({"tag":"mix","count":3})"));
     setCell(4, 2, core::CellValue::number(-7.25));
     setCell(4, 3, core::CellValue::number(0.5));
-    // Body row 5: literal error, formula with cached number, formula with
-    // cached error. A formula cell carries the marker value type, its source,
-    // the compiled references and the cached result.
+    // Body row 5: a literal error.
     setCell(5, 0, core::CellValue::error(core::ErrorCode::DivByZero, "division by zero"));
-    {
-        core::Cell& formulaCell = table.cellOrCreate(table.rowIdAt(5), table.colIdAt(1));
-        formulaCell.value = core::CellValue::formula();
-        formulaCell.formula = "10 * 4";
-        formulaCell.formulaIr = R"({"kind":"binary","op":"*"})";
-        formulaCell.cached = core::CellValue::number(40);
+
+    // Two formula columns (doc 04 section 2.1): the column carries the source
+    // and the compiled references, its data rows the computed results —
+    // numbers in one, an error in the other. The header row of a formula
+    // column is an ordinary cell: it is no data row. The footer row holds a
+    // static label, as footer rows take no formula.
+    doc.formulaCol = table.colIdAt(4);
+    doc.failingCol = table.colIdAt(5);
+    doc.formulaIr = R"({"version":2,"mode":"expr","template":"__C(0) * 0.1","refs":[{"slot":0,"kind":"col_rel","table_id":)"
+        + std::to_string(doc.tableA) + R"(,"col_id":)" + std::to_string(table.colIdAt(3)) + R"(,"row_delta":0,"use_header_name":true}]})";
+    doc.failingIr = R"({"version":2,"mode":"expr","template":"1 / 0","refs":[]})";
+    model.setColumnFormula(doc.tableA, doc.formulaCol, "小计 * 0.1", doc.formulaIr);
+    model.setColumnFormula(doc.tableA, doc.failingCol, "1 / 0", doc.failingIr);
+    for (int row = 2; row <= 6; ++row) {
+        setCell(row, 4, core::CellValue::number(1.5 * (row - 1)));
+        setCell(row, 5, core::CellValue::error(core::ErrorCode::DivByZero, "division by zero"));
     }
-    {
-        core::Cell& failing = table.cellOrCreate(table.rowIdAt(5), table.colIdAt(2));
-        failing.value = core::CellValue::formula();
-        failing.formula = "1 / 0";
-        failing.formulaIr = R"({"kind":"binary","op":"/"})";
-        failing.cached = core::CellValue::error(core::ErrorCode::DivByZero, "division by zero");
-    }
-    // Footer row: formula total.
-    {
-        core::Cell& total = table.cellOrCreate(table.rowIdAt(7), table.colIdAt(3));
-        total.value = core::CellValue::formula();
-        total.formula = "SUM(小计)";
-        total.formulaIr = R"({"kind":"range"})";
-        total.cached = core::CellValue::number(105.0);
-    }
+    setCell(7, 4, core::CellValue::text("合计"));
 
     // Styles and formats on cells, rows and columns.
     {
@@ -303,12 +304,11 @@ void buildRichDocument(RichDoc& doc)
 
 // ---- round trip comparison helpers ----------------------------------------------------------
 
+// A cell holds a value, a style, a format and a control: a formula is a
+// property of its column and is compared with the columns.
 void requireSameCell(const core::Cell& original, const core::Cell& loaded)
 {
     CHECK(original.value == loaded.value);
-    CHECK(original.cached == loaded.cached);
-    CHECK(original.formula == loaded.formula);
-    CHECK(original.formulaIr == loaded.formulaIr);
     CHECK(original.styleId == loaded.styleId);
     CHECK(original.formatId == loaded.formatId);
     CHECK(original.controlJson == loaded.controlJson);
@@ -347,6 +347,9 @@ void requireSameTable(const core::Table& original, const core::Table& loaded)
         CHECK(a.width == b.width);
         CHECK(a.hidden == b.hidden);
         CHECK(a.styleId == b.styleId);
+        // A formula column stays one: source and compiled references.
+        CHECK(a.formulaSource == b.formulaSource);
+        CHECK(a.formulaIr == b.formulaIr);
     }
     REQUIRE(loaded.mergedRanges.size() == original.mergedRanges.size());
     for (std::size_t i = 0; i < original.mergedRanges.size(); ++i) {
@@ -994,7 +997,7 @@ TEST_CASE("v_cells_readable serves external SQL tools", "[storage][repository][v
     std::string error;
     Statement stmt = db.prepare(
         "SELECT sheet_name, table_name, row_order, col_order, value_type, display_value,"
-        " formula_source FROM v_cells_readable ORDER BY sheet_name, table_name, row_order, col_order",
+        " col_formula_source FROM v_cells_readable ORDER BY sheet_name, table_name, row_order, col_order",
         &error);
     REQUIRE(stmt.isValid());
 
@@ -1022,16 +1025,38 @@ TEST_CASE("v_cells_readable serves external SQL tools", "[storage][repository][v
     CHECK(rows.front().display == "项目");
     CHECK(rows.front().formula.empty());
 
-    // Formula cells expose the cached display value and the source.
+    // The data rows of a formula column are marked as computed (value_type 6)
+    // and expose the column's formula; what they display is the result. Every
+    // other cell belongs to a data column: no formula is named.
     bool sawFormula = false;
+    bool sawFailing = false;
     for (const Row& row : rows) {
+        if (row.table != "预算") {
+            continue;
+        }
+        INFO("row " << row.rowOrder << " col " << row.colOrder << " type " << row.valueType << " display ["
+                    << row.display << "] formula [" << row.formula << "]");
         if (row.valueType == 6) {
             sawFormula = true;
             CHECK_FALSE(row.formula.empty());
-            CHECK((row.display == "40.0" || row.display == "105.0" || row.display.empty()));
+            if (row.formula == "小计 * 0.1") {
+                CHECK((row.display == "1.5" || row.display == "3.0" || row.display == "4.5" || row.display == "6.0"
+                    || row.display == "7.5"));
+            } else {
+                sawFailing = true;
+                CHECK(row.formula == "1 / 0");
+                CHECK(row.display.empty()); // an error has no display text of its own
+            }
+        } else if (row.colOrder >= 262144) { // the fifth and sixth columns: the formula columns
+            // The header and footer cells of a formula column name its formula
+            // too; they are not computed, so they are not marked.
+            CHECK_FALSE(row.formula.empty());
+        } else {
+            CHECK(row.formula.empty());
         }
     }
     CHECK(sawFormula);
+    CHECK(sawFailing);
 
     // Row/col order keys come through so external consumers can sort.
     std::int64_t previousRowOrder = -1000000000;
@@ -1292,24 +1317,28 @@ TEST_CASE("benchmark: open a 10,000 and 100,000 cell document", "[storage][repos
     measureCellDocument("100k cells", 1000, 100, dir.file("hundred-k.ousia"));
 }
 
-TEST_CASE("Formula text without the marker is normalised on load", "[storage][repository]")
+TEST_CASE("A column formula round-trips without the formula engine", "[storage][repository]")
 {
     TempDir dir("plain-formula");
     const auto file = dir.file("plain.ousia");
     SqliteDocumentRepository repo;
 
     // A document assembled without the formula engine (import, tests) holds
-    // the formula text alone.
+    // the column's formula and the results as they were computed.
     EntityId tableId = 0;
+    const std::string ir = R"({"version":2,"mode":"expr","template":"__C(0) * 2","refs":[]})";
     {
         core::DocumentModel model;
         model.resetToNew();
         core::Table& table = model.addTable(model.sheets().front().id, "数据", 0.0, 0.0, 3, 2);
         tableId = table.id();
-        core::Cell& cell = table.cellOrCreate(table.rowIdAt(1), table.colIdAt(1));
-        cell.formula = "A2 * 2";
-        cell.formulaIr = R"({"version":1})";
-        cell.cached = core::CellValue::number(84);
+        table.options.headerRows = 1;
+        table.cellOrCreate(table.rowIdAt(0), table.colIdAt(0)).value = core::CellValue::text("数量");
+        table.cellOrCreate(table.rowIdAt(0), table.colIdAt(1)).value = core::CellValue::text("两倍");
+        table.cellOrCreate(table.rowIdAt(1), table.colIdAt(0)).value = core::CellValue::number(21);
+        table.cellOrCreate(table.rowIdAt(1), table.colIdAt(1)).value = core::CellValue::number(42);
+        table.cellOrCreate(table.rowIdAt(2), table.colIdAt(1)).value = core::CellValue::text("not computed");
+        model.setColumnFormula(tableId, table.colIdAt(1), "数量 * 2", ir);
         REQUIRE_OK(repo.create(file, model));
         repo.close();
     }
@@ -1318,11 +1347,19 @@ TEST_CASE("Formula text without the marker is normalised on load", "[storage][re
     REQUIRE_OK(repo.open(file, loaded));
     const core::Table* table = loaded.tableById(tableId);
     REQUIRE(table != nullptr);
-    const core::Cell* cell = table->cell(table->rowIdAt(1), table->colIdAt(1));
-    REQUIRE(cell != nullptr);
-    CHECK(cell->isFormula());
-    CHECK(cell->value.type() == core::CellValueType::Formula);
-    CHECK(cell->formula == "A2 * 2");
-    CHECK(cell->formulaIr == R"({"version":1})");
-    CHECK(cell->cached == core::CellValue::number(84));
+    const core::Table::Column& column = table->cols[1];
+    CHECK(column.isFormula());
+    CHECK(column.formulaSource == "数量 * 2");
+    CHECK(column.formulaIr == ir);
+    CHECK(table->isFormulaColumn(1));
+    // The data rows come back as they were stored, marked as computed.
+    CHECK(table->valueAt(1, 1).number() == 42);
+    CHECK(table->valueAt(2, 1).text() == "not computed");
+    // The header row of the column is not computed: it stays the title.
+    CHECK(table->valueAt(0, 1).text() == "两倍");
+    // A cell of a data column is never marked.
+    CHECK_FALSE(table->isFormulaColumn(0));
+    CHECK(queryInt(repo.connection(), "SELECT count(*) FROM table_cols WHERE formula_source IS NOT NULL").value_or(-1) == 1);
+    CHECK(queryInt(repo.connection(), "SELECT count(*) FROM cells WHERE value_type = 6").value_or(-1) == 2);
+    REQUIRE_OK(repo.close());
 }

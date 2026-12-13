@@ -35,9 +35,9 @@ bool contains(const std::vector<T>& items, const U& item)
 }
 
 // A formula the engine refused, with the reason.
-#define REQUIRE_FORMULA(fixture, row, col, source) \
+#define REQUIRE_FORMULA(fixture, col, source) \
     do { \
-        const bool accepted = (fixture).setFormula((row), (col), (source)); \
+        const bool accepted = (fixture).setFormula((col), (source)); \
         INFO("compile error: " << (fixture).lastError); \
         REQUIRE(accepted); \
     } while (false)
@@ -67,11 +67,6 @@ bool contains(const std::vector<T>& items, const U& item)
     do { \
         INFO("cell holds: " << (cell).toPlainString()); \
         REQUIRE(isNumber((cell), (expected))); \
-    } while (false)
-#define REQUIRE_ERR(cell, expected) \
-    do { \
-        INFO("cell holds: " << (cell).toPlainString()); \
-        REQUIRE(isError((cell), (expected))); \
     } while (false)
 
 // For results that are not exactly representable.
@@ -126,23 +121,29 @@ public:
 
 } // namespace
 
-TEST_CASE("Formulas compute from the cells they read", "[formula][engine]")
+TEST_CASE("A column formula computes every data row from the cells it reads", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 3);
-    fixture.setValue(1, 0, 4);
+    fixture.setValue(1, 1, 3);
+    fixture.setValue(2, 1, 4);
 
-    REQUIRE_FORMULA(fixture, 2, 0, "A1 + A2");
-    CHECK_NUM(fixture.value(2, 0), 7);
-    CHECK(fixture.formulaText(2, 0) == "A1 + A2");
+    REQUIRE_FORMULA(fixture, 4, "B2 + B3");
+    // Every data row of the column, and only those: the header row is not computed.
+    CHECK(fixture.table->isFormulaColumn(4));
+    CHECK(fixture.table->cols[4].formulaSource == "B2 + B3");
+    CHECK_NUM(fixture.value(1, 4), 7);
+    CHECK_NUM(fixture.value(5, 4), 7);
+    CHECK(fixture.value(0, 4).isEmpty());
+    CHECK(fixture.formulaText(4) == "B2 + B3");
 
-    // Editing an input recomputes the formula and reports it.
-    fixture.setValue(0, 0, 10);
-    const RecalcReport report = fixture.engine->recalc({fixture.key(0, 0)});
-    CHECK_NUM(fixture.value(2, 0), 14);
-    REQUIRE(report.changedCells.size() == 1);
-    CHECK(report.changedCells[0] == fixture.key(2, 0));
-    CHECK(report.evaluated == 1);
+    // Editing an input recomputes the rows that read it and reports them.
+    fixture.setValue(1, 1, 10);
+    const RecalcReport report = fixture.engine->recalc({fixture.key(1, 1)});
+    CHECK_NUM(fixture.value(1, 4), 14);
+    CHECK_NUM(fixture.value(8, 4), 14);
+    REQUIRE(report.changedCells.size() == 9);
+    CHECK(contains(report.changedCells, fixture.key(1, 4)));
+    CHECK(report.evaluated == 9);
     CHECK(report.cycles.empty());
 
     // An edit that does not reach the formula leaves it alone.
@@ -151,47 +152,50 @@ TEST_CASE("Formulas compute from the cells they read", "[formula][engine]")
     CHECK(untouched.changedCells.empty());
 
     // The same value again: computed, but nothing changed downstream.
-    fixture.setValue(0, 0, 10);
-    const RecalcReport same = fixture.engine->recalc({fixture.key(0, 0)});
-    CHECK(same.evaluated == 1);
+    fixture.setValue(1, 1, 10);
+    const RecalcReport same = fixture.engine->recalc({fixture.key(1, 1)});
+    CHECK(same.evaluated == 9);
     CHECK(same.changedCells.empty());
 }
 
 TEST_CASE("Recalculation follows dependency order and cuts off unchanged values", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 12);
-    REQUIRE_FORMULA(fixture, 0, 1, "A1 > 10 ? \"高\" : \"低\"");
-    REQUIRE_FORMULA(fixture, 0, 2, "B1 + \"!\"");
-    REQUIRE_FORMULA(fixture, 0, 3, "C1 + C1");
-    CHECK_TEXT(fixture.value(0, 3), "高!高!");
+    fixture.setValue(1, 0, 12);
+    REQUIRE_FORMULA(fixture, 1, "A > 10 ? \"高\" : \"低\"");
+    REQUIRE_FORMULA(fixture, 2, "B + \"!\"");
+    REQUIRE_FORMULA(fixture, 3, "C + C");
+    CHECK_TEXT(fixture.value(1, 3), "高!高!");
+    CHECK_TEXT(fixture.value(2, 3), "低!低!"); // the row below reads its own, blank, A
 
-    // 12 -> 15 keeps B1 at "高": C1 and D1 are skipped.
-    fixture.setValue(0, 0, 15);
-    RecalcReport report = fixture.engine->recalc({fixture.key(0, 0)});
-    CHECK_TEXT(fixture.value(0, 1), "高");
+    // 12 -> 15 keeps column B at "高": the rows of C and D are skipped.
+    fixture.setValue(1, 0, 15);
+    RecalcReport report = fixture.engine->recalc({fixture.key(1, 0)});
+    CHECK_TEXT(fixture.value(1, 1), "高");
     CHECK(report.evaluated == 1);
     CHECK(report.skipped == 2);
     CHECK(report.changedCells.empty());
 
     // 15 -> 3 travels all the way.
-    fixture.setValue(0, 0, 3);
-    report = fixture.engine->recalc({fixture.key(0, 0)});
-    CHECK_TEXT(fixture.value(0, 3), "低!低!");
+    fixture.setValue(1, 0, 3);
+    report = fixture.engine->recalc({fixture.key(1, 0)});
+    CHECK_TEXT(fixture.value(1, 3), "低!低!");
     CHECK(report.evaluated == 3);
     CHECK(report.skipped == 0);
     CHECK(report.changedCells.size() == 3);
 
     // A fan-in diamond computes the join once.
     FormulaFixture diamond;
-    diamond.setValue(0, 0, 1);
-    REQUIRE(diamond.setFormula(0, 1, "A1 + 1"));
-    REQUIRE(diamond.setFormula(1, 1, "A1 + 2"));
-    REQUIRE(diamond.setFormula(2, 1, "B1 + B2"));
-    diamond.setValue(0, 0, 5);
-    const RecalcReport joined = diamond.engine->recalc({diamond.key(0, 0)});
-    CHECK_NUM(diamond.value(2, 1), 13);
+    diamond.setValue(1, 0, 1);
+    REQUIRE(diamond.setFormula(1, "A + 1"));
+    REQUIRE(diamond.setFormula(2, "A + 2"));
+    REQUIRE(diamond.setFormula(3, "B + C"));
+    CHECK_NUM(diamond.value(1, 3), 5);
+    diamond.setValue(1, 0, 5);
+    const RecalcReport joined = diamond.engine->recalc({diamond.key(1, 0)});
+    CHECK_NUM(diamond.value(1, 3), 13);
     CHECK(joined.evaluated == 3);
+    CHECK(joined.changedCells.size() == 3);
 }
 
 TEST_CASE("Cell values map to JavaScript values", "[formula][engine]")
@@ -200,82 +204,186 @@ TEST_CASE("Cell values map to JavaScript values", "[formula][engine]")
 
     SECTION("blank cells read as null")
     {
-        REQUIRE_FORMULA(fixture, 0, 1, "A1 + 5");
-        REQUIRE_FORMULA(fixture, 1, 1, "A1 ?? \"空\"");
-        REQUIRE_FORMULA(fixture, 2, 1, "A1 == null ? \"yes\" : \"no\"");
-        CHECK_NUM(fixture.value(0, 1), 5);
+        REQUIRE_FORMULA(fixture, 1, "A2 + 5");
+        CHECK_NUM(fixture.value(1, 1), 5);
+        REQUIRE_FORMULA(fixture, 1, "A2 ?? \"空\"");
         CHECK_TEXT(fixture.value(1, 1), "空");
-        CHECK_TEXT(fixture.value(2, 1), "yes");
+        REQUIRE_FORMULA(fixture, 1, "A2 == null ? \"yes\" : \"no\"");
+        CHECK_TEXT(fixture.value(1, 1), "yes");
     }
 
     SECTION("text, booleans, dates and durations")
     {
-        fixture.setText(0, 0, "订单");
-        fixture.setValue(1, 0, 42);
-        fixture.model.cellAtPos(fixture.tableId, 2, 0).value = CellValue::boolean(true);
-        fixture.model.cellAtPos(fixture.tableId, 3, 0).value = CellValue::dateTime(0);
-        fixture.model.cellAtPos(fixture.tableId, 4, 0).value = CellValue::durationMs(90000);
+        fixture.setText(1, 0, "订单");
+        fixture.setValue(2, 0, 42);
+        cellAt(fixture, *fixture.table, 3, 0).value = CellValue::boolean(true);
+        cellAt(fixture, *fixture.table, 4, 0).value = CellValue::dateTime(0);
+        cellAt(fixture, *fixture.table, 5, 0).value = CellValue::durationMs(90000);
 
-        REQUIRE_FORMULA(fixture, 0, 1, "A1 + \"-\" + A2");
-        REQUIRE_FORMULA(fixture, 1, 1, "A2 * 2");
-        REQUIRE_FORMULA(fixture, 2, 1, "A3 ? \"是\" : \"否\"");
-        REQUIRE_FORMULA(fixture, 3, 1, "A4.getFullYear()");
-        REQUIRE_FORMULA(fixture, 4, 1, "A5 / 1000");
-        CHECK_TEXT(fixture.value(0, 1), "订单-42");
+        REQUIRE_FORMULA(fixture, 1, "A2 + \"-\" + A3");
+        CHECK_TEXT(fixture.value(1, 1), "订单-42");
+        REQUIRE_FORMULA(fixture, 1, "A3 * 2");
         CHECK_NUM(fixture.value(1, 1), 84);
-        CHECK_TEXT(fixture.value(2, 1), "是");
-        CHECK_NUM(fixture.value(3, 1), 1970);
-        CHECK_NUM(fixture.value(4, 1), 90);
+        REQUIRE_FORMULA(fixture, 1, "A4 ? \"是\" : \"否\"");
+        CHECK_TEXT(fixture.value(1, 1), "是");
+        REQUIRE_FORMULA(fixture, 1, "A5.getFullYear()");
+        CHECK_NUM(fixture.value(1, 1), 1970);
+        REQUIRE_FORMULA(fixture, 1, "A6 / 1000");
+        CHECK_NUM(fixture.value(1, 1), 90);
     }
 
     SECTION("JSON cells arrive as objects and arrays")
     {
-        fixture.model.cellAtPos(fixture.tableId, 0, 0).value = CellValue::json(R"({"items":[10,20]})");
-        REQUIRE_FORMULA(fixture, 0, 1, "A1.items[1] + 1");
-        REQUIRE_FORMULA(fixture, 1, 1, "JSON.stringify(A1)");
-        CHECK_NUM(fixture.value(0, 1), 21);
+        cellAt(fixture, *fixture.table, 1, 0).value = CellValue::json(R"({"items":[10,20]})");
+        REQUIRE_FORMULA(fixture, 1, "A2.items[1] + 1");
+        CHECK_NUM(fixture.value(1, 1), 21);
+        REQUIRE_FORMULA(fixture, 1, "JSON.stringify(A2)");
         CHECK_TEXT(fixture.value(1, 1), R"({"items":[10,20]})");
     }
 
     SECTION("results become cell values")
     {
-        REQUIRE_FORMULA(fixture, 0, 1, "\"x\" + 1");
-        REQUIRE_FORMULA(fixture, 1, 1, "1 < 2");
-        REQUIRE_FORMULA(fixture, 2, 1, "new Date(2026, 0, 2)");
-        REQUIRE_FORMULA(fixture, 3, 1, "[1, 2, 3]");
-        REQUIRE_FORMULA(fixture, 4, 1, "({a: 1, b: [true]})");
-        REQUIRE_FORMULA(fixture, 5, 1, "null");
-        REQUIRE_FORMULA(fixture, 6, 1, "undefined");
-        CHECK_TEXT(fixture.value(0, 1), "x1");
+        REQUIRE_FORMULA(fixture, 1, "\"x\" + 1");
+        CHECK_TEXT(fixture.value(1, 1), "x1");
+        REQUIRE_FORMULA(fixture, 1, "1 < 2");
         CHECK(fixture.value(1, 1).type() == CellValueType::Boolean);
         CHECK(fixture.value(1, 1).boolean());
-        CHECK(fixture.value(2, 1).type() == CellValueType::DateTime);
-        CHECK(fixture.value(3, 1).type() == CellValueType::Json);
-        CHECK(fixture.value(3, 1).text() == "[1,2,3]");
-        CHECK(fixture.value(4, 1).type() == CellValueType::Json);
-        CHECK(fixture.value(4, 1).text() == R"({"a":1,"b":[true]})");
-        CHECK(fixture.value(5, 1).isEmpty());
-        CHECK(fixture.value(6, 1).isEmpty());
+        REQUIRE_FORMULA(fixture, 1, "new Date(2026, 0, 2)");
+        CHECK(fixture.value(1, 1).type() == CellValueType::DateTime);
+        REQUIRE_FORMULA(fixture, 1, "[1, 2, 3]");
+        CHECK(fixture.value(1, 1).type() == CellValueType::Json);
+        CHECK(fixture.value(1, 1).text() == "[1,2,3]");
+        REQUIRE_FORMULA(fixture, 1, "({a: 1, b: [true]})");
+        CHECK(fixture.value(1, 1).type() == CellValueType::Json);
+        CHECK(fixture.value(1, 1).text() == R"({"a":1,"b":[true]})");
+        REQUIRE_FORMULA(fixture, 1, "null");
+        CHECK(fixture.value(1, 1).isEmpty());
+        REQUIRE_FORMULA(fixture, 1, "undefined");
+        CHECK(fixture.value(1, 1).isEmpty());
     }
 
     SECTION("statement blocks are formulas too")
     {
-        fixture.setValue(0, 0, 21);
-        REQUIRE(fixture.setFormula(0, 1, "{ const a = A1; return a * 2; }"));
-        REQUIRE(fixture.setFormula(1, 1, "let t = 0; for (let i = 1; i <= 3; i++) t += i; return t;"));
-        CHECK_NUM(fixture.value(0, 1), 42);
+        fixture.setValue(1, 0, 21);
+        REQUIRE(fixture.setFormula(1, "{ const a = A2; return a * 2; }"));
+        CHECK_NUM(fixture.value(1, 1), 42);
+        REQUIRE(fixture.setFormula(1, "let t = 0; for (let i = 1; i <= 3; i++) t += i; return t;"));
         CHECK_NUM(fixture.value(1, 1), 6);
     }
 
     SECTION("ranges are handed over as views")
     {
         // The comma operator evaluates the view and yields a constant.
-        REQUIRE_FORMULA(fixture, 0, 3, "(A1:A3, 7)");
-        CHECK_NUM(fixture.value(0, 3), 7);
-        fixture.setValue(1, 0, 1);
+        REQUIRE_FORMULA(fixture, 3, "(A2:A4, 7)");
+        CHECK_NUM(fixture.value(1, 3), 7);
+        fixture.setValue(2, 0, 1);
         // The area is a dependency even though its values are not used.
-        const RecalcReport report = fixture.engine->recalc({fixture.key(1, 0)});
-        CHECK(report.evaluated == 1);
+        const RecalcReport report = fixture.engine->recalc({fixture.key(2, 0)});
+        CHECK(report.evaluated == 9);
+    }
+}
+
+TEST_CASE("A column reads its own column and its neighbours by row offset", "[formula][engine]")
+{
+    FormulaFixture fixture;
+    // Rows 2 to 5 carry amounts; 余额 adds each to what the row above holds.
+    fixture.setValue(1, 0, 10);
+    fixture.setValue(2, 0, 20);
+    fixture.setValue(3, 0, -5);
+    fixture.setValue(4, 0, 3);
+    REQUIRE_FORMULA(fixture, 3, "(余额$1 ?? 0) + 数量");
+    CHECK_NUM(fixture.value(1, 3), 10); // the first data row has nothing above it
+    CHECK_NUM(fixture.value(2, 3), 30);
+    CHECK_NUM(fixture.value(3, 3), 25);
+    CHECK_NUM(fixture.value(4, 3), 28);
+    // A blank amount counts as nothing, and the balance carries on.
+    CHECK_NUM(fixture.value(5, 3), 28);
+    CHECK_NUM(fixture.value(9, 3), 28);
+
+    SECTION("an edit recomputes the row and the rows that follow it")
+    {
+        fixture.setValue(3, 0, 5);
+        const RecalcReport report = fixture.engine->recalc({fixture.key(3, 0)});
+        INFO("rows: " << fixture.value(1, 3).toPlainString() << ' ' << fixture.value(2, 3).toPlainString() << ' '
+                      << fixture.value(3, 3).toPlainString() << ' ' << fixture.value(4, 3).toPlainString() << ' '
+                      << fixture.value(5, 3).toPlainString() << ' ' << fixture.value(9, 3).toPlainString());
+        CHECK_NUM(fixture.value(2, 3), 30); // above the edit: untouched
+        CHECK_NUM(fixture.value(3, 3), 35);
+        CHECK_NUM(fixture.value(4, 3), 38);
+        CHECK(report.evaluated == 7); // data rows 4 to 10
+        CHECK(report.changedCells.size() == 7);
+    }
+
+    SECTION("a new data row in the middle is computed, and shifts the ones below")
+    {
+        const std::vector<EntityId> inserted = fixture.model.insertRows(fixture.tableId, 2, 1);
+        REQUIRE(inserted.size() == 1);
+        StructureChange change;
+        change.insertedRows = inserted;
+        fixture.engine->afterStructureChanged(fixture.tableId, change);
+        const RecalcReport report = fixture.engine->recalc({});
+        // Row 3 is new and blank: its balance is the one above it.
+        CHECK_NUM(fixture.value(2, 3), 10);
+        CHECK_NUM(fixture.value(3, 3), 30);
+        CHECK_NUM(fixture.value(4, 3), 25);
+        CHECK(contains(report.changedCells, CellKey{fixture.tableId, inserted.front(), fixture.table->colIdAt(3)}));
+        // A value typed into the new row takes part.
+        fixture.setValue(2, 0, 100);
+        fixture.engine->recalc({fixture.key(2, 0)});
+        CHECK_NUM(fixture.value(2, 3), 110);
+        CHECK_NUM(fixture.value(3, 3), 130);
+        CHECK_NUM(fixture.value(4, 3), 125);
+    }
+
+    SECTION("a row that moves takes its neighbours along")
+    {
+        // The last row with an amount (3) moves up under the first data row:
+        // 3, 10, 20, -5.
+        fixture.model.moveRows(fixture.tableId, 4, 1, 1);
+        StructureChange change;
+        change.rowsReordered = true;
+        fixture.engine->afterStructureChanged(fixture.tableId, change);
+        fixture.engine->recalc({});
+        CHECK_NUM(fixture.value(1, 3), 3);
+        CHECK_NUM(fixture.value(2, 3), 13);
+        CHECK_NUM(fixture.value(3, 3), 33);
+        CHECK_NUM(fixture.value(4, 3), 28);
+    }
+
+    SECTION("a removed row changes what the row above is")
+    {
+        fixture.model.removeRows(fixture.tableId, 2, 1); // the row holding 20
+        StructureChange change;
+        change.rowsRemoved = true;
+        fixture.engine->afterStructureChanged(fixture.tableId, change);
+        fixture.engine->recalc({});
+        CHECK_NUM(fixture.value(1, 3), 10);
+        CHECK_NUM(fixture.value(2, 3), 5);
+        CHECK_NUM(fixture.value(3, 3), 8);
+    }
+
+    SECTION("the row below is read with a negative offset")
+    {
+        REQUIRE_FORMULA(fixture, 2, "A$-1 != null ? A$-1 - A : 0");
+        CHECK_NUM(fixture.value(1, 2), 10); // 20 - 10
+        CHECK_NUM(fixture.value(2, 2), -25); // -5 - 20
+        CHECK_NUM(fixture.value(3, 2), 8); // 3 - (-5)
+        CHECK_NUM(fixture.value(4, 2), 0); // the row below is blank
+        CHECK_NUM(fixture.value(5, 2), 0); // both blank
+        // Reading itself one row up and one row down closes a loop; one
+        // direction alone is a chain, which is no cycle.
+        CHECK(fixture.setFormula(2, "C$-1 + 1"));
+        CHECK_NUM(fixture.value(1, 2), 9); // 9 rows of "+ 1", from the last one up
+        CHECK(fixture.setFormula(2, "C$1 + C$-1"));
+        CHECK_ERR(fixture.value(1, 2), ErrorCode::Cycle);
+    }
+
+    SECTION("the header row is no data row: an offset never reaches into it")
+    {
+        REQUIRE_FORMULA(fixture, 4, "A$1 == null ? \"首行\" : \"有上行\"");
+        CHECK_TEXT(fixture.value(1, 4), "首行");
+        CHECK_TEXT(fixture.value(2, 4), "有上行");
+        CHECK(fixture.value(0, 4).isEmpty()); // the header row is not computed
     }
 }
 
@@ -285,7 +393,7 @@ TEST_CASE("JavaScript errors become spreadsheet error codes", "[formula][engine]
     struct Sample {
         const char* source;
         ErrorCode code;
-        bool accepted; // false when the tokenizer already rejects the source
+        bool accepted; // false when the source does not compile
     };
     constexpr Sample samples[]{
         {"1 / 0", ErrorCode::DivByZero, true},                        // Infinity
@@ -294,133 +402,293 @@ TEST_CASE("JavaScript errors become spreadsheet error codes", "[formula][engine]
         {"noSuchFunction(3)", ErrorCode::Name, true},                 // ReferenceError
         {"throw new Error(\"boom\")", ErrorCode::RuntimeError, true}, // #JS_ERR!
         {"new Array(-1)", ErrorCode::Value, true},                    // RangeError
-        {"(A1 +", ErrorCode::Syntax, true},                           // parse error
-        {"A1 + 'abc", ErrorCode::Syntax, false},                      // lexical error
+        {"(A2 +", ErrorCode::Syntax, false},                          // parse error
+        {"A2 + 'abc", ErrorCode::Syntax, false},                      // lexical error
     };
 
     // Column C, away from the cells the sources mention.
-    const CellKey sampleCell = fixture.key(0, 2);
     for (const auto& sample : samples) {
         INFO(sample.source);
         std::string error;
-        const bool ok = fixture.engine->setFormula(sampleCell, sample.source, &error);
+        const bool ok = fixture.engine->setColumnFormula(fixture.column(2), sample.source, &error);
         CHECK(ok == sample.accepted);
         if (!sample.accepted) {
             CHECK_FALSE(error.empty());
         }
-        fixture.engine->recalc({sampleCell});
-        CHECK_ERR(fixture.value(0, 2), sample.code);
+        fixture.engine->recalc({});
+        // Stored all the same: the data rows of the column show where it went wrong.
+        CHECK(fixture.table->cols[2].isFormula());
+        CHECK_ERR(fixture.value(1, 2), sample.code);
     }
 
     // A formula that does not parse can be fixed in place.
-    fixture.setValue(1, 0, 4);
-    REQUIRE_FORMULA(fixture, 0, 0, "A2 * 10");
-    CHECK_NUM(fixture.value(0, 0), 40);
+    fixture.setValue(2, 0, 4);
+    REQUIRE_FORMULA(fixture, 2, "A3 * 10");
+    CHECK_NUM(fixture.value(1, 2), 40);
 
-    // Errors travel through the cells that read them.
-    fixture.engine->setFormula(fixture.key(1, 1), "1 / 0", nullptr);
-    fixture.engine->recalc({fixture.key(1, 1)});
-    REQUIRE_FORMULA(fixture, 2, 1, "B2 + 100");
-    CHECK_ERR(fixture.value(2, 1), ErrorCode::DivByZero);
+    // Errors travel through the columns that read them.
+    fixture.engine->setColumnFormula(fixture.column(1), "1 / 0", nullptr);
+    fixture.engine->recalc({});
+    REQUIRE_FORMULA(fixture, 2, "B2 + 100");
+    CHECK_ERR(fixture.value(1, 2), ErrorCode::DivByZero);
 }
 
 TEST_CASE("Errors raised by the script carry their own code", "[formula][engine][builtins]")
 {
     FormulaFixture fixture;
-    const char* source = "if (A1 < 0) { throw new FormulaError(\"#VALUE!\", \"不能为负数\"); } return A1 * 2;";
-    fixture.setValue(0, 0, 3);
-    REQUIRE_FORMULA(fixture, 0, 1, source);
-    CHECK_NUM(fixture.value(0, 1), 6);
+    const char* source = "if (A2 < 0) { throw new FormulaError(\"#VALUE!\", \"不能为负数\"); } return A2 * 2;";
+    fixture.setValue(1, 0, 3);
+    REQUIRE_FORMULA(fixture, 1, source);
+    CHECK_NUM(fixture.value(1, 1), 6);
 
-    fixture.setValue(0, 0, -3);
-    fixture.engine->recalc({fixture.key(0, 0)});
-    CHECK_ERR(fixture.value(0, 1), ErrorCode::Value);
-    CHECK(fixture.value(0, 1).errorMessage() == "不能为负数");
+    fixture.setValue(1, 0, -3);
+    fixture.engine->recalc({fixture.key(1, 0)});
+    CHECK_ERR(fixture.value(1, 1), ErrorCode::Value);
+    CHECK(fixture.value(1, 1).errorMessage() == "不能为负数");
 
     // An unknown code is still an error, reported as a script error.
-    fixture.engine->setFormula(fixture.key(1, 1), "throw new FormulaError(\"#NOPE!\", \"x\")", nullptr);
-    fixture.engine->recalc({fixture.key(1, 1)});
-    CHECK_ERR(fixture.value(1, 1), ErrorCode::RuntimeError);
+    fixture.engine->setColumnFormula(fixture.column(2), "throw new FormulaError(\"#NOPE!\", \"x\")", nullptr);
+    fixture.engine->recalc({});
+    CHECK_ERR(fixture.value(1, 2), ErrorCode::RuntimeError);
 }
 
 TEST_CASE("References survive structural changes", "[formula][engine]")
 {
     FormulaFixture fixture;
     fixture.setValue(2, 0, 30);
-    // The formula sits in a row and column of its own, clear of the ones
-    // the sections below insert, move and delete.
-    REQUIRE_FORMULA(fixture, 5, 3, "A3 * 2");
+    // The formula names the cell A3 by its coordinates, from a column of its own.
+    REQUIRE_FORMULA(fixture, 3, "A3 * 2");
     REQUIRE_NUM(fixture.value(5, 3), 60);
 
     auto& model = fixture.model;
-    const auto after = [&] { return fixture.engine->afterStructureChanged(fixture.tableId); };
+    // Tell the engine what changed, and compute what it made stale.
+    const auto after = [&fixture](const StructureChange& change) {
+        fixture.engine->afterStructureChanged(fixture.tableId, change);
+        return fixture.engine->recalc({});
+    };
 
     SECTION("rows inserted above move the reference down")
     {
-        model.insertRows(fixture.tableId, 0, 2);
-        after();
-        CHECK(fixture.formulaText(7, 3) == "A5 * 2");
+        StructureChange inserted;
+        inserted.insertedRows = model.insertRows(fixture.tableId, 0, 2);
+        after(inserted);
+        CHECK(fixture.formulaText(3) == "A5 * 2");
         CHECK_NUM(fixture.value(7, 3), 60);
 
         model.removeRows(fixture.tableId, 0, 2);
-        after();
-        CHECK(fixture.formulaText(5, 3) == "A3 * 2");
+        StructureChange removed;
+        removed.rowsRemoved = true;
+        after(removed);
+        CHECK(fixture.formulaText(3) == "A3 * 2");
         CHECK_NUM(fixture.value(5, 3), 60);
     }
 
     SECTION("columns inserted before move the reference right")
     {
         model.insertColumns(fixture.tableId, 0, 1);
-        after();
-        CHECK(fixture.formulaText(5, 4) == "B3 * 2");
+        StructureChange columns;
+        columns.columnsChanged = true;
+        after(columns);
+        // The formula column moved with the others: it is column E now.
+        CHECK(fixture.table->isFormulaColumn(4));
+        CHECK(fixture.formulaText(4) == "B3 * 2");
         CHECK_NUM(fixture.value(5, 4), 60);
     }
 
     SECTION("moving a row keeps the reference on its cell")
     {
         model.moveRows(fixture.tableId, 2, 1, 0);
-        after();
-        CHECK(fixture.formulaText(5, 3) == "A1 * 2");
+        StructureChange reordered;
+        reordered.rowsReordered = true;
+        after(reordered);
+        CHECK(fixture.formulaText(3) == "A1 * 2");
         CHECK_NUM(fixture.value(5, 3), 60);
     }
 
     SECTION("deleting the referenced row leaves #REF!")
     {
         model.removeRows(fixture.tableId, 2, 1);
-        after();
+        StructureChange removed;
+        removed.rowsRemoved = true;
+        after(removed);
         CHECK_ERR(fixture.value(4, 3), ErrorCode::Ref);
-        CHECK(fixture.formulaText(4, 3) == "#REF! * 2");
+        CHECK(fixture.formulaText(3) == "#REF! * 2");
     }
 
     SECTION("editing the cell that moved in recomputes the formula")
     {
-        model.insertRows(fixture.tableId, 0, 1);
-        after();
+        StructureChange inserted;
+        inserted.insertedRows = model.insertRows(fixture.tableId, 0, 1);
+        after(inserted);
         fixture.setValue(3, 0, 50);
         fixture.engine->recalc({fixture.key(3, 0)});
         CHECK_NUM(fixture.value(6, 3), 100);
     }
+
+    SECTION("deleting the referenced column leaves #REF!, and a column added does not")
+    {
+        model.removeColumns(fixture.tableId, 0, 1);
+        StructureChange columns;
+        columns.columnsChanged = true;
+        after(columns);
+        CHECK_ERR(fixture.value(5, 2), ErrorCode::Ref);
+        CHECK(fixture.formulaText(2) == "#REF! * 2");
+    }
+}
+
+TEST_CASE("Rows that become data rows are computed; rows that stop being them are emptied", "[formula][engine]")
+{
+    FormulaFixture fixture;
+    fixture.setTitle(0, ""); // the header cell of column A is empty, like any new row
+    for (int row = 1; row < 10; ++row) {
+        fixture.setValue(row, 0, row);
+    }
+    REQUIRE_FORMULA(fixture, 2, "A * 2");
+    // A reader that names one data row of the column by its coordinates.
+    REQUIRE_FORMULA(fixture, 3, "C2 + 1");
+    CHECK_NUM(fixture.value(5, 3), 3);
+
+    const auto after = [&fixture](const StructureChange& change) {
+        fixture.engine->afterStructureChanged(fixture.tableId, change);
+        return fixture.engine->recalc({});
+    };
+    const auto columnC = [&fixture](int row) { return fixture.table->cell(fixture.table->rowIdAt(row), fixture.table->colIdAt(2)); };
+
+    SECTION("rows inserted inside the header push the header row into the body")
+    {
+        StructureChange inserted;
+        inserted.insertedRows = fixture.model.insertRows(fixture.tableId, 0, 2);
+        const RecalcReport report = after(inserted);
+        // The header is a count: the first new row is the header now. The
+        // second new row and the old header row are data rows, uncomputed so
+        // far — in each of the two formula columns.
+        CHECK(report.evaluated == 4);
+        CHECK(fixture.table->headerRows() == 1);
+        CHECK_FALSE(fixture.table->isComputed(0, 2));
+        CHECK_NUM(fixture.value(1, 2), 0); // empty * 2
+        CHECK_NUM(fixture.value(2, 2), 0); // the old header row: its A cell is empty
+        CHECK_NUM(fixture.value(3, 2), 2); // the row that held 1
+        CHECK_NUM(fixture.value(4, 2), 4);
+        CHECK_NUM(fixture.value(11, 2), 18);
+    }
+
+    SECTION("a header that grows takes rows from the body: what the formula computed there is gone")
+    {
+        CHECK(columnC(1) != nullptr);
+        fixture.table->options.headerRows = 2;
+        StructureChange options;
+        options.optionsChanged = true;
+        const RecalcReport report = after(options);
+        CHECK(report.changedCells.size() == 10); // C2 emptied, and every row of the column that names it
+        CHECK_FALSE(fixture.table->isComputed(1, 2));
+        CHECK(columnC(1) == nullptr); // a band cell is an ordinary cell, and this one is empty
+        CHECK_NUM(fixture.value(2, 2), 4);
+        CHECK_NUM(fixture.value(5, 3), 1); // C2 is empty now: null + 1
+
+        // What it was comes back when the row is a data row again.
+        fixture.table->options.headerRows = 1;
+        after(options);
+        CHECK_NUM(fixture.value(1, 2), 2);
+        CHECK_NUM(fixture.value(5, 3), 3);
+    }
+
+    SECTION("a footer that grows does the same at the other end")
+    {
+        fixture.table->options.footerRows = 2;
+        StructureChange options;
+        options.optionsChanged = true;
+        after(options);
+        CHECK(columnC(8) == nullptr);
+        CHECK(columnC(9) == nullptr);
+        CHECK_NUM(fixture.value(7, 2), 14);
+        fixture.table->options.footerRows = 0;
+        after(options);
+        CHECK_NUM(fixture.value(8, 2), 16);
+        CHECK_NUM(fixture.value(9, 2), 18);
+    }
+
+    SECTION("removing the header row makes the first data row the header")
+    {
+        fixture.model.removeRows(fixture.tableId, 0, 1);
+        StructureChange removed;
+        removed.rowsRemoved = true;
+        after(removed);
+        CHECK(fixture.table->rowCount() == 9);
+        CHECK_FALSE(fixture.table->isComputed(0, 2));
+        CHECK(columnC(0) == nullptr);
+        CHECK_NUM(fixture.value(1, 2), 4); // the row that held 2, now the second data row
+        CHECK_NUM(fixture.value(1, 3), 1); // its reader names a cell that is a band cell now
+    }
+}
+
+TEST_CASE("A relative column follows its column, and is shown by its current title", "[formula][engine]")
+{
+    FormulaFixture fixture;
+    fixture.setValue(1, 0, 7);
+    fixture.setValue(1, 1, 5);
+    REQUIRE_FORMULA(fixture, 3, "数量 * 单价");
+    CHECK_NUM(fixture.value(1, 3), 35);
+
+    // The title changed: the formula still reads the same column, and says so.
+    fixture.setTitle(0, "件数");
+    fixture.engine->refreshSources();
+    CHECK(fixture.formulaText(3) == "件数 * 单价");
+    CHECK_NUM(fixture.value(1, 3), 35);
+
+    // Columns move: the formula goes with the one it reads — by its title,
+    // and by its letter when the column it reads has none.
+    REQUIRE_FORMULA(fixture, 4, "A * 2");
+    const EntityId quantity = fixture.table->colIdAt(0);
+    fixture.model.moveColumns(fixture.tableId, 0, 1, 3);
+    REQUIRE(fixture.table->colPos(quantity) == 2); // B, C, A, D, E, F
+    StructureChange columns;
+    columns.columnsChanged = true;
+    fixture.engine->afterStructureChanged(fixture.tableId, columns);
+    fixture.engine->refreshSources();
+    fixture.engine->recalc({});
+    CHECK(fixture.table->isFormulaColumn(3));
+    CHECK(fixture.formulaText(3) == "件数 * 单价");
+    CHECK(fixture.formulaText(4) == "C * 2");
+    CHECK_NUM(fixture.value(1, 3), 35);
+    CHECK_NUM(fixture.value(1, 4), 14);
+}
+
+TEST_CASE("A title that names two columns has to be spelled by its letter", "[formula][engine]")
+{
+    FormulaFixture fixture;
+    fixture.setValue(1, 0, 7);
+    fixture.setValue(1, 5, 9);
+    fixture.setTitle(5, "数量");
+    CHECK_FALSE(fixture.setFormula(2, "数量 * 2"));
+    CHECK(fixture.lastError.find("不唯一") != std::string::npos);
+    REQUIRE_FORMULA(fixture, 2, "A * 2");
+    REQUIRE_FORMULA(fixture, 3, "F * 2");
+    CHECK_NUM(fixture.value(1, 2), 14);
+    CHECK_NUM(fixture.value(1, 3), 18);
 }
 
 TEST_CASE("Ranges grow with the table and follow renames", "[formula][engine][builtins]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 1);
-    fixture.setValue(1, 0, 2);
-    fixture.setValue(2, 0, 3);
-    REQUIRE_FORMULA(fixture, 0, 3, "SUM(A1:A3)");
-    CHECK_NUM(fixture.value(0, 3), 6);
+    fixture.setValue(1, 0, 1);
+    fixture.setValue(2, 0, 2);
+    fixture.setValue(3, 0, 3);
+    REQUIRE_FORMULA(fixture, 3, "SUM(A2:A4)");
+    CHECK_NUM(fixture.value(1, 3), 6);
 
     // A row inside the area belongs to it from now on.
-    fixture.model.insertRows(fixture.tableId, 1, 1);
-    fixture.engine->afterStructureChanged(fixture.tableId);
-    CHECK(fixture.formulaText(0, 3) == "SUM(A1:A4)");
-    fixture.setValue(1, 0, 10);
-    fixture.engine->recalc({fixture.key(1, 0)});
-    CHECK_NUM(fixture.value(0, 3), 16);
+    const std::vector<EntityId> inserted = fixture.model.insertRows(fixture.tableId, 2, 1);
+    StructureChange change;
+    change.insertedRows = inserted;
+    fixture.engine->afterStructureChanged(fixture.tableId, change);
+    fixture.engine->recalc({});
+    CHECK(fixture.formulaText(3) == "SUM(A2:A5)");
+    fixture.setValue(2, 0, 10);
+    fixture.engine->recalc({fixture.key(2, 0)});
+    CHECK_NUM(fixture.value(1, 3), 16);
 
     // A whole column skips the header band but includes every body row. The
-    // formula lives in another table: inside the column it would read itself.
+    // formula names another table: its own column would read itself.
     Table& income = fixture.model.addTable(fixture.sheetId, "收入", 0.0, 300.0, 8, 2);
     income.options.headerRows = 1;
     income.options.footerRows = 1;
@@ -429,154 +697,113 @@ TEST_CASE("Ranges grow with the table and follow renames", "[formula][engine][bu
     }
     cellAt(fixture, income, 0, 0).value = CellValue::number(1000);
     cellAt(fixture, income, 7, 0).value = CellValue::number(2000);
-    REQUIRE_FORMULA(fixture, 0, 4, "SUM(收入::A:A)");
-    CHECK_NUM(fixture.value(0, 4), 30);
+    REQUIRE_FORMULA(fixture, 4, "SUM(收入::A:A)");
+    CHECK_NUM(fixture.value(1, 4), 30);
+    // ALL() also reads the bands.
+    REQUIRE_FORMULA(fixture, 5, "SUM(ALL(收入::A:A))");
+    CHECK_NUM(fixture.value(1, 5), 3030);
 
     // Renaming the table rewrites what the user sees; the ids did not change.
     REQUIRE(fixture.model.renameObject(income.id(), "2026 收入"));
-    fixture.engine->afterStructureChanged(income.id());
-    CHECK(fixture.formulaText(0, 4) == "SUM('2026 收入'::A:A)");
-    CHECK_NUM(fixture.value(0, 4), 30);
-    REQUIRE_FORMULA(fixture, 1, 4, "'2026 收入'::A2 * 2");
-    CHECK_NUM(fixture.value(1, 4), 10);
+    fixture.engine->refreshSources();
+    CHECK(fixture.formulaText(4) == "SUM('2026 收入'::A:A)");
+    CHECK_NUM(fixture.value(1, 4), 30);
+    REQUIRE_FORMULA(fixture, 5, "'2026 收入'::A2 * 2");
+    CHECK_NUM(fixture.value(1, 5), 10);
     REQUIRE(fixture.model.renameObject(income.id(), "利润"));
-    fixture.engine->afterStructureChanged(income.id());
-    CHECK(fixture.formulaText(0, 4) == "SUM(利润::A:A)");
-    CHECK(fixture.formulaText(1, 4) == "利润::A2 * 2");
-    CHECK_NUM(fixture.value(1, 4), 10);
+    fixture.engine->refreshSources();
+    CHECK(fixture.formulaText(4) == "SUM(利润::A:A)");
+    CHECK(fixture.formulaText(5) == "利润::A2 * 2");
+    CHECK_NUM(fixture.value(1, 5), 10);
 }
 
 TEST_CASE("Removing a table turns its readers into #REF!", "[formula][engine]")
 {
     FormulaFixture fixture;
     Table& other = fixture.model.addTable(fixture.sheetId, "其它", 0.0, 500.0, 4, 3);
-    cellAt(fixture, other, 0, 0).value = CellValue::number(21);
-    REQUIRE_FORMULA(fixture, 0, 0, "其它::A1 * 2");
-    CHECK_NUM(fixture.value(0, 0), 42);
+    cellAt(fixture, other, 1, 0).value = CellValue::number(21);
+    REQUIRE_FORMULA(fixture, 1, "其它::A2 * 2");
+    CHECK_NUM(fixture.value(1, 1), 42);
 
     const EntityId otherId = other.id();
     REQUIRE(fixture.model.removeObject(otherId));
-    const RecalcReport report = fixture.engine->afterGridRemoved(otherId);
-    CHECK_ERR(fixture.value(0, 0), ErrorCode::Ref);
-    CHECK(report.changedCells.size() == 1);
+    fixture.engine->afterGridRemoved(otherId);
+    const RecalcReport report = fixture.engine->recalc({});
+    CHECK_ERR(fixture.value(1, 1), ErrorCode::Ref);
+    CHECK(report.changedCells.size() == 9);
+    CHECK(fixture.formulaText(1) == "#REF! * 2");
     // The removed table's own formulas are simply gone.
     fixture.engine->recalcAll();
-    CHECK_ERR(fixture.value(0, 0), ErrorCode::Ref);
-}
-
-TEST_CASE("Title references follow the column header", "[formula][engine]")
-{
-    FormulaFixture fixture;
-    Table& income = fixture.model.addTable(fixture.sheetId, "收入", 0.0, 300.0, 6, 3);
-    income.options.headerRows = 1;
-    cellAt(fixture, income, 0, 0).value = CellValue::text("一月");
-    cellAt(fixture, income, 0, 1).value = CellValue::text("二月");
-    cellAt(fixture, income, 4, 0).value = CellValue::number(7);
-    cellAt(fixture, income, 4, 1).value = CellValue::number(5);
-
-    // The formula sits in the third column, outside the two it names.
-    const auto key = [&](int row, int col) { return CellKey{income.id(), income.rowIdAt(row), income.colIdAt(col)}; };
-    REQUIRE(fixture.engine->setFormula(key(4, 2), "@[一月] * @[二月]", nullptr));
-    fixture.engine->recalc({key(4, 2)});
-    CHECK_NUM(income.valueAt(4, 2), 35);
-
-    // The title is looked up again after every structural change: renaming
-    // the header retargets nothing, a new title wins.
-    cellAt(fixture, income, 0, 1).value = CellValue::text("三月");
-    fixture.engine->recalc({key(0, 1)});
-    CHECK_ERR(income.valueAt(4, 2), ErrorCode::Ref);
-    cellAt(fixture, income, 0, 1).value = CellValue::text("二月");
-    fixture.engine->recalc({key(0, 1)});
-    CHECK_NUM(income.valueAt(4, 2), 35);
+    CHECK_ERR(fixture.value(1, 1), ErrorCode::Ref);
 }
 
 TEST_CASE("Cycles are reported and heal when broken", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.engine->setFormula(fixture.key(0, 0), "B1 + 1", nullptr);
-    fixture.engine->setFormula(fixture.key(0, 1), "A1 + 1", nullptr);
-    fixture.engine->setFormula(fixture.key(1, 0), "A1 + 1", nullptr); // depends on the cycle
-    fixture.engine->setFormula(fixture.key(2, 0), "A3 + 1", nullptr); // refers to itself
+    REQUIRE(fixture.setFormula(0, "B + 1"));
+    REQUIRE(fixture.setFormula(1, "A + 1"));
+    REQUIRE(fixture.setFormula(2, "B + 1")); // depends on the cycle
+    REQUIRE(fixture.setFormula(3, "D + 1")); // reads itself
     const RecalcReport report = fixture.engine->recalcAll();
-    CHECK_ERR(fixture.value(0, 0), ErrorCode::Cycle);
-    CHECK_ERR(fixture.value(0, 1), ErrorCode::Cycle);
     CHECK_ERR(fixture.value(1, 0), ErrorCode::Cycle);
-    CHECK_ERR(fixture.value(2, 0), ErrorCode::Cycle);
-    CHECK(report.cycles.size() == 4);
+    CHECK_ERR(fixture.value(1, 1), ErrorCode::Cycle);
+    CHECK_ERR(fixture.value(1, 2), ErrorCode::Cycle);
+    CHECK_ERR(fixture.value(1, 3), ErrorCode::Cycle);
+    CHECK(report.cycles.size() == 36); // four columns, nine data rows
 
-    // B1 becomes a constant: the rest settles.
-    fixture.engine->unregisterCell(fixture.key(0, 1));
-    fixture.setValue(0, 1, 41);
-    const RecalcReport healed = fixture.engine->recalc({fixture.key(0, 1)});
-    CHECK_NUM(fixture.value(0, 0), 42);
-    CHECK_NUM(fixture.value(1, 0), 43);
-    CHECK_ERR(fixture.value(2, 0), ErrorCode::Cycle);
-    // A3 does not read B1, so this run never came near it.
+    // Column B becomes a constant: the rest settles.
+    fixture.clearFormula(1);
+    std::vector<CellKey> constants;
+    for (int row = 1; row < 10; ++row) {
+        fixture.setValue(row, 1, 41);
+        constants.push_back(fixture.key(row, 1));
+    }
+    const RecalcReport healed = fixture.engine->recalc(constants);
+    CHECK_NUM(fixture.value(1, 0), 42);
+    CHECK_NUM(fixture.value(1, 2), 42);
+    CHECK_ERR(fixture.value(1, 3), ErrorCode::Cycle);
+    // Column D does not read B, so this run never came near it.
     CHECK(healed.cycles.empty());
-    CHECK(healed.changedCells.size() == 2);
 }
 
-TEST_CASE("Formulas can be replaced, restored and reloaded", "[formula][engine]")
+TEST_CASE("Formulas can be replaced, cleared and reloaded", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 6);
-    REQUIRE_FORMULA(fixture, 0, 2, "A1 * 2");
-    REQUIRE_FORMULA(fixture, 0, 3, "C1 + 1");
-    CHECK_NUM(fixture.value(0, 3), 13);
+    fixture.setValue(1, 0, 6);
+    REQUIRE_FORMULA(fixture, 2, "A2 * 2");
+    REQUIRE_FORMULA(fixture, 3, "C2 + 1");
+    CHECK_NUM(fixture.value(1, 3), 13);
 
-    // The user types a number over the formula in C1.
-    const CellKey c1 = fixture.key(0, 2);
-    fixture.engine->unregisterCell(c1);
-    fixture.setValue(0, 2, 100);
-    fixture.engine->recalc({c1});
-    CHECK_NUM(fixture.value(0, 3), 101);
-    fixture.setValue(0, 0, 7);
-    const RecalcReport detached = fixture.engine->recalc({fixture.key(0, 0)});
-    CHECK_NUM(fixture.value(0, 2), 100);
+    // What the column held is no data: setting the formula replaced it.
+    fixture.setValue(1, 2, 100); // a formula column takes no value
+    fixture.engine->recalc({fixture.key(1, 2)});
+    CHECK_NUM(fixture.value(1, 2), 12);
+
+    // The column's formula is cleared: a data column again, without values.
+    fixture.clearFormula(2);
+    CHECK_FALSE(fixture.table->isFormulaColumn(2));
+    CHECK(fixture.value(1, 2).isEmpty());
+    CHECK_NUM(fixture.value(1, 3), 1); // what it reads is blank: null + 1
+    fixture.setValue(1, 2, 100);
+    fixture.engine->recalc({fixture.key(1, 2)});
+    CHECK_NUM(fixture.value(1, 3), 101);
+    fixture.setValue(1, 0, 7);
+    const RecalcReport detached = fixture.engine->recalc({fixture.key(1, 0)});
+    CHECK_NUM(fixture.value(1, 2), 100);
     CHECK(detached.evaluated == 0);
 
     // Undo brings the formula back, with its dependencies.
-    REQUIRE(fixture.engine->setFormula(c1, "A1 * 2", nullptr));
-    fixture.engine->recalc({c1});
-    CHECK_NUM(fixture.value(0, 2), 14);
-    CHECK_NUM(fixture.value(0, 3), 15);
+    REQUIRE(fixture.setFormula(2, "A2 * 2"));
+    CHECK_NUM(fixture.value(1, 2), 14);
+    CHECK_NUM(fixture.value(1, 3), 15);
 
     // Loading the file: the graph is rebuilt from the stored references.
     fixture.engine->rebuildAll();
-    fixture.setValue(0, 0, 9);
+    fixture.setValue(1, 0, 9);
     const RecalcReport all = fixture.engine->recalcAll();
-    CHECK(all.evaluated == 2);
-    CHECK_NUM(fixture.value(0, 2), 18);
-    CHECK_NUM(fixture.value(0, 3), 19);
-}
-
-TEST_CASE("Autofill copies formulas with shifted references", "[formula][engine]")
-{
-    FormulaFixture fixture;
-    for (int row = 0; row < 3; ++row) {
-        fixture.setValue(row, 0, row + 1);
-        fixture.setValue(row, 1, 10);
-    }
-    REQUIRE_FORMULA(fixture, 0, 2, "A1 * $B$1");
-    const CellKey source = fixture.key(0, 2);
-    const auto ir = FormulaIr::parse(fixture.model.cellAt(source.tableId, source.rowId, source.colId).formulaIr);
-    REQUIRE(ir.has_value());
-    for (int row = 1; row < 3; ++row) {
-        const Location target{fixture.tableId, row, 2};
-        const FormulaIr shifted = fixture.engine->shifted(*ir, Location{fixture.tableId, 0, 2}, target);
-        const std::string text = fixture.engine->renderSource(target, shifted);
-        CHECK(text == "A" + std::to_string(row + 1) + " * $B$1");
-        std::string error;
-        INFO(error);
-        REQUIRE(fixture.engine->setFormula(fixture.key(row, 2), text, &error));
-    }
-    fixture.engine->recalcAll();
-    CHECK_NUM(fixture.value(1, 2), 20);
-    CHECK_NUM(fixture.value(2, 2), 30);
-    fixture.setValue(1, 0, 5);
-    fixture.engine->recalc({fixture.key(1, 0)});
-    CHECK_NUM(fixture.value(1, 2), 50);
-    CHECK_NUM(fixture.value(2, 2), 30);
+    CHECK(all.evaluated == 18); // two columns, nine data rows
+    CHECK_NUM(fixture.value(1, 2), 18);
+    CHECK_NUM(fixture.value(1, 3), 19);
 }
 
 TEST_CASE("Custom function modules extend the formula language", "[formula][engine]")
@@ -596,39 +823,42 @@ TEST_CASE("Custom function modules extend the formula language", "[formula][engi
     REQUIRE(loaded.empty());
     REQUIRE(fixture.engine->customFunctionNames().size() == 2);
 
-    fixture.setValue(0, 0, 500);
-    REQUIRE_FORMULA(fixture, 0, 1, "calcTax(A1) * 2");
-    REQUIRE_FORMULA(fixture, 1, 1, "finance_utils.calcTax(A1)");
-    REQUIRE_FORMULA(fixture, 2, 1, "double(A1)");
+    fixture.setValue(1, 0, 500);
+    REQUIRE_FORMULA(fixture, 1, "calcTax(A2) * 2");
+    REQUIRE_FORMULA(fixture, 2, "finance_utils.calcTax(A2)");
+    REQUIRE_FORMULA(fixture, 3, "double(A2)");
     // calcTax(500) = double(500) * 0.1 = 100.
-    CHECK_NUM(fixture.value(0, 1), 200);
-    CHECK_NUM(fixture.value(1, 1), 100);
-    CHECK_NUM(fixture.value(2, 1), 1000);
+    CHECK_NUM(fixture.value(1, 1), 200);
+    CHECK_NUM(fixture.value(1, 2), 100);
+    CHECK_NUM(fixture.value(1, 3), 1000);
 
     // Only functions are published; a plain const stays inside its module.
-    fixture.engine->setFormula(fixture.key(3, 1), "rate", nullptr);
-    fixture.engine->recalc({fixture.key(3, 1)});
-    CHECK_ERR(fixture.value(3, 1), ErrorCode::Name);
+    REQUIRE(fixture.setFormula(4, "rate"));
+    CHECK_ERR(fixture.value(1, 4), ErrorCode::Name);
 
-    // Editing a module recomputes exactly the formulas that call it.
+    // Editing a module recomputes exactly the columns that call it.
     main.code = "import { double } from \"./helpers.js\";\nexport function calcTax(taxable) { return double(taxable) * 0.2; }\n";
     fixture.model.setCustomFunctions({helpers, main});
     const std::vector<std::string> reloaded = fixture.engine->loadCustomFunctions();
     INFO("reload errors: " << joinLines(reloaded));
     REQUIRE(reloaded.empty());
-    const RecalcReport report = fixture.engine->afterCustomFunctionChanged("calcTax");
-    CHECK_NUM(fixture.value(0, 1), 400);
-    CHECK_NUM(fixture.value(1, 1), 200);
-    CHECK_NUM(fixture.value(2, 1), 1000);
-    CHECK(report.evaluated == 2);
-    CHECK(report.changedCells.size() == 2);
+    fixture.engine->afterCustomFunctionChanged("calcTax");
+    const RecalcReport report = fixture.engine->recalc({});
+    CHECK_NUM(fixture.value(1, 1), 400);
+    CHECK_NUM(fixture.value(1, 2), 200);
+    CHECK_NUM(fixture.value(1, 3), 1000);
+    CHECK(report.evaluated == 18);
+    CHECK(report.changedCells.size() == 18);
+    CHECK(fixture.engine->dependentsOfCustomFunction("double").size() == 1);
 
     // A function that disappears leaves #NAME! behind.
     fixture.model.setCustomFunctions({helpers});
     REQUIRE(fixture.engine->loadCustomFunctions().empty());
     fixture.engine->afterCustomFunctionChanged("calcTax");
-    CHECK_ERR(fixture.value(0, 1), ErrorCode::Name);
+    const RecalcReport gone = fixture.engine->recalc({});
+    CHECK(gone.evaluated == 18);
     CHECK_ERR(fixture.value(1, 1), ErrorCode::Name);
+    CHECK_ERR(fixture.value(1, 2), ErrorCode::Name);
 
     // Disabled modules are not loaded at all.
     CustomFunction disabled = helpers;
@@ -658,8 +888,8 @@ TEST_CASE("Custom functions may not shadow the built-ins", "[formula][engine][bu
     REQUIRE(errors.size() == 1);
     CHECK(errors[0].find("SUM") != std::string::npos);
     // The module's other exports still work.
-    REQUIRE_FORMULA(fixture, 0, 0, "ok(4) + SUM(1, 2)");
-    CHECK_NUM(fixture.value(0, 0), 7);
+    REQUIRE_FORMULA(fixture, 0, "ok(4) + SUM(1, 2)");
+    CHECK_NUM(fixture.value(1, 0), 7);
 }
 
 TEST_CASE("Runaway scripts are stopped without taking the engine down", "[formula][engine]")
@@ -669,12 +899,12 @@ TEST_CASE("Runaway scripts are stopped without taking the engine down", "[formul
         EngineSettings settings;
         settings.jsTimeoutMs = 80;
         FormulaFixture fixture{settings};
-        fixture.engine->setFormula(fixture.key(0, 0), "while (true) {}", nullptr);
-        const RecalcReport report = fixture.engine->recalc({fixture.key(0, 0)});
-        CHECK_ERR(fixture.value(0, 0), ErrorCode::Timeout);
-        CHECK(report.elapsedMs < 2000.0);
-        REQUIRE_FORMULA(fixture, 1, 0, "1 + 1");
-        CHECK_NUM(fixture.value(1, 0), 2);
+        fixture.engine->setColumnFormula(fixture.column(0), "while (true) {}", nullptr);
+        const RecalcReport report = fixture.engine->recalc({});
+        CHECK_ERR(fixture.value(1, 0), ErrorCode::Timeout);
+        CHECK(report.elapsedMs < 9000.0);
+        REQUIRE_FORMULA(fixture, 1, "1 + 1");
+        CHECK_NUM(fixture.value(1, 1), 2);
     }
 
     SECTION("the memory limit")
@@ -683,11 +913,11 @@ TEST_CASE("Runaway scripts are stopped without taking the engine down", "[formul
         settings.jsTimeoutMs = 10000;
         settings.memoryLimitBytes = std::size_t{4} << 20;
         FormulaFixture fixture{settings};
-        fixture.engine->setFormula(fixture.key(0, 0), "let a = []; while (true) { a.push(new Array(20000).fill(1)); }", nullptr);
-        fixture.engine->recalc({fixture.key(0, 0)});
-        CHECK_ERR(fixture.value(0, 0), ErrorCode::OutOfMemory);
-        REQUIRE_FORMULA(fixture, 1, 0, "[1, 2, 3]");
-        CHECK(fixture.value(1, 0).text() == "[1,2,3]");
+        fixture.engine->setColumnFormula(fixture.column(0), "let a = []; while (true) { a.push(new Array(20000).fill(1)); }", nullptr);
+        fixture.engine->recalc({});
+        CHECK_ERR(fixture.value(1, 0), ErrorCode::OutOfMemory);
+        REQUIRE_FORMULA(fixture, 1, "[1, 2, 3]");
+        CHECK(fixture.value(1, 1).text() == "[1,2,3]");
     }
 
     SECTION("endless recursion")
@@ -695,37 +925,39 @@ TEST_CASE("Runaway scripts are stopped without taking the engine down", "[formul
         EngineSettings settings;
         settings.jsTimeoutMs = 5000;
         FormulaFixture fixture{settings};
-        fixture.engine->setFormula(fixture.key(0, 0), "function f() { return f(); } f()", nullptr);
-        const RecalcReport report = fixture.engine->recalc({fixture.key(0, 0)});
-        CHECK(fixture.value(0, 0).isError());
-        CHECK_FALSE(isError(fixture.value(0, 0), ErrorCode::Timeout));
-        CHECK(report.elapsedMs < 3000.0);
-        REQUIRE_FORMULA(fixture, 1, 0, "1 + 1");
-        CHECK_NUM(fixture.value(1, 0), 2);
+        fixture.engine->setColumnFormula(fixture.column(0), "function f() { return f(); } f()", nullptr);
+        const RecalcReport report = fixture.engine->recalc({});
+        CHECK(fixture.value(1, 0).isError());
+        CHECK_FALSE(isError(fixture.value(1, 0), ErrorCode::Timeout));
+        CHECK(report.elapsedMs < 27000.0);
+        REQUIRE_FORMULA(fixture, 1, "1 + 1");
+        CHECK_NUM(fixture.value(1, 1), 2);
     }
 
-    SECTION("the caller cancels between cells")
+    SECTION("the caller cancels between rows")
     {
         FormulaFixture fixture;
-        REQUIRE_FORMULA(fixture, 0, 1, "A1 * 2");
-        REQUIRE_FORMULA(fixture, 0, 2, "B1 * 2");
+        REQUIRE_FORMULA(fixture, 1, "A * 2");
+        REQUIRE_FORMULA(fixture, 2, "B * 2");
         int polls = 0;
-        const RecalcReport report = fixture.engine->recalc({fixture.key(0, 0)}, [&polls] { return ++polls > 1; });
+        const RecalcReport report = fixture.engine->recalc({fixture.key(1, 0)}, [&polls] { return ++polls > 1; });
         CHECK(report.cancelled);
         CHECK(report.evaluated == 0);
-        CHECK(report.pending.size() == 2);
+        REQUIRE(report.pending.size() == 2);
+        CHECK(contains(report.pending, fixture.key(1, 1)));
+        CHECK(contains(report.pending, fixture.key(1, 2)));
         // The next run without cancellation finishes the work.
         const RecalcReport finished = fixture.engine->recalcAll();
-        CHECK(finished.evaluated == 2);
-        CHECK_NUM(fixture.value(0, 2), 0);
+        CHECK(finished.evaluated == 18);
+        CHECK_NUM(fixture.value(1, 2), 0);
     }
 }
 
 TEST_CASE("Query tables refresh and feed formulas", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 3);
-    fixture.setValue(1, 0, 4);
+    fixture.setValue(1, 0, 3);
+    fixture.setValue(2, 0, 4);
     auto query = std::make_unique<QueryTable>(fixture.model.allocId(), fixture.sheetId, "汇总");
     const EntityId queryId = query->id();
     fixture.model.addObject(std::move(query));
@@ -738,18 +970,18 @@ TEST_CASE("Query tables refresh and feed formulas", "[formula][engine]")
 
     SECTION("results arrive, update and stay quiet when unchanged")
     {
-        REQUIRE_FORMULA(fixture, 0, 4, "汇总::A2 * 10");
-        CHECK_ERR(fixture.value(0, 4), ErrorCode::Ref); // no row before the first run
+        REQUIRE_FORMULA(fixture, 4, "汇总::A2 * 10");
+        CHECK_ERR(fixture.value(1, 4), ErrorCode::Ref); // no row before the first run
         const RecalcReport first = fixture.engine->recalcAll();
         CHECK(first.refreshed == 1);
         CHECK(first.changedQueryTables.size() == 1);
         CHECK(first.changedQueryTables[0] == queryId);
-        CHECK_NUM(fixture.value(0, 4), 70);
+        CHECK_NUM(fixture.value(1, 4), 70);
 
-        fixture.setValue(1, 0, 6);
-        const RecalcReport second = fixture.engine->recalc({fixture.key(1, 0)});
+        fixture.setValue(2, 0, 6);
+        const RecalcReport second = fixture.engine->recalc({fixture.key(2, 0)});
         CHECK(second.refreshed == 1);
-        CHECK_NUM(fixture.value(0, 4), 90);
+        CHECK_NUM(fixture.value(1, 4), 90);
 
         // An edit outside the query's sources does not run it again.
         fixture.setValue(5, 5, 1);
@@ -781,18 +1013,20 @@ TEST_CASE("Query tables refresh and feed formulas", "[formula][engine]")
     SECTION("a query that reads its own reader is an SQL cycle")
     {
         // The query sums column A, so a formula in column A closes a loop.
-        REQUIRE_FORMULA(fixture, 0, 0, "汇总::A2 * 10");
+        REQUIRE_FORMULA(fixture, 0, "汇总::A2 * 10");
         INFO("query error: " << table->lastError);
         const RecalcReport report = fixture.engine->recalcAll();
         CHECK(table->lastError == "#SQL_CYCLE!");
-        CHECK_ERR(fixture.value(0, 0), ErrorCode::Cycle);
-        CHECK(report.cycles.size() == 2);
+        CHECK_ERR(fixture.value(1, 0), ErrorCode::Cycle);
+        CHECK(contains(report.cycles, queryTableNodeKey(queryId)));
+        CHECK(contains(report.cycles, fixture.key(1, 0)));
         CHECK(report.changedQueryTables.size() == 1);
 
-        // Replacing the formula with a number opens the loop.
-        fixture.engine->unregisterCell(fixture.key(0, 0));
-        fixture.setValue(0, 0, 5);
-        const RecalcReport healed = fixture.engine->recalc({fixture.key(0, 0)});
+        // Taking the formula away opens the loop.
+        fixture.clearFormula(0);
+        fixture.setValue(1, 0, 5);
+        fixture.setValue(2, 0, 4);
+        const RecalcReport healed = fixture.engine->recalc({fixture.key(1, 0), fixture.key(2, 0)});
         CHECK(table->lastError.empty());
         REQUIRE(table->result.rows.size() == 1);
         CHECK_NUM(table->result.rows[0][0], 9);
@@ -808,38 +1042,48 @@ TEST_CASE("Query tables refresh and feed formulas", "[formula][engine]")
     }
 }
 
-TEST_CASE("The editor can compile and preview a formula without storing it", "[formula][engine]")
+TEST_CASE("The editor can compile and preview a column formula without storing it", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 3);
-    fixture.setValue(0, 1, 4);
-    // A formula in C1 reads the row of its own table.
-    const Location where{fixture.tableId, 0, 2};
+    fixture.setValue(1, 0, 3);
+    fixture.setValue(1, 1, 4);
+    // The formula of column C, previewed for the first data row.
+    const Location where{fixture.tableId, 1, 2};
 
-    const CompileResult compiled = fixture.engine->compile(where, "A1 + 收入::B2  /* x */ + B1");
+    const CompileResult compiled = fixture.engine->compile(where, "A2 + 收入::B2  /* x */ + B2");
+    INFO(compiled.error);
     REQUIRE(compiled.ok);
     REQUIRE(compiled.sourceSpans.size() == 3);
     CHECK(compiled.sourceSpans[0].start == 0);
-    CHECK(compiled.sourceSpans[0].length == 2); // A1
+    CHECK(compiled.sourceSpans[0].length == 2); // A2
     CHECK(compiled.sourceSpans[1].length == std::string_view("收入::B2").size());
     CHECK(compiled.sourceSpans[1].start == 5);
-    CHECK(compiled.sourceSpans[2].start == std::string_view("A1 + 收入::B2  /* x */ + ").size());
-    CHECK(compiled.sourceSpans[2].length == 2); // B1
+    CHECK(compiled.sourceSpans[2].start == std::string_view("A2 + 收入::B2  /* x */ + ").size());
+    CHECK(compiled.sourceSpans[2].length == 2); // B2
     CHECK(compiled.sourceSpans[0].slot == 0);
     CHECK(compiled.sourceSpans[1].slot == 1);
     CHECK(compiled.sourceSpans[2].slot == 2);
 
-    // Nothing is written: A1 stays as it was after a preview.
-    const CellValue before = fixture.value(0, 2);
+    // Nothing is written: C2 stays as it was after a preview.
+    const CellValue before = fixture.value(1, 2);
     std::string error;
-    const auto value = fixture.engine->preview(where, "A1 + B1", &error);
+    const auto value = fixture.engine->preview(where, "A2 + B2", &error);
     REQUIRE(value.has_value());
     CHECK(isNumber(*value, 7));
     CHECK(error.empty());
-    CHECK(fixture.value(0, 2) == before);
+    CHECK(fixture.value(1, 2) == before);
+    CHECK_FALSE(fixture.table->isFormulaColumn(2));
     CHECK(fixture.engine->recalcAll().evaluated == 0);
 
-    const auto broken = fixture.engine->preview(where, "(A1 +", &error);
+    // A column's formula reads its own table relative to the previewed row.
+    CHECK(isNumber(*fixture.engine->preview(where, "数量 * 单价", &error), 12));
+    fixture.setValue(2, 0, 2);
+    fixture.setValue(2, 1, 5);
+    CHECK(isNumber(*fixture.engine->preview(Location{fixture.tableId, 2, 2}, "数量 * 单价", &error), 10));
+    // Without a data row (a band row) the first one serves.
+    CHECK(isNumber(*fixture.engine->preview(Location{fixture.tableId, 0, 2}, "A2 + B2", &error), 7));
+
+    const auto broken = fixture.engine->preview(where, "(A2 +", &error);
     CHECK_FALSE(broken.has_value());
     CHECK_FALSE(error.empty());
     const auto failing = fixture.engine->preview(where, "1 / 0", &error);
@@ -851,6 +1095,20 @@ TEST_CASE("The editor can compile and preview a formula without storing it", "[f
     REQUIRE(all.ok);
     REQUIRE(all.sourceSpans.size() == 1);
     CHECK(all.sourceSpans[0].length == std::string_view("ALL(B:B)").size());
+
+    // What the row offsets of a formula read for a data row: what the editor
+    // shows next to "余额$1".
+    const CompileResult running = fixture.engine->compile(where, "(余额$1 ?? 0) + 数量");
+    REQUIRE(running.ok);
+    auto offsets = fixture.engine->offsetValues(where, running.ir);
+    REQUIRE(offsets.size() == 1);
+    CHECK(offsets[0].first == 0);
+    CHECK(offsets[0].second.isEmpty()); // nothing above the first data row
+    fixture.setValue(1, 3, 100);
+    fixture.setValue(1, 0, 7);
+    offsets = fixture.engine->offsetValues(Location{fixture.tableId, 2, 2}, running.ir);
+    REQUIRE(offsets.size() == 1);
+    CHECK(isNumber(offsets[0].second, 100));
 }
 
 TEST_CASE("Free expressions evaluate without a document", "[formula][engine]")
@@ -867,7 +1125,7 @@ TEST_CASE("Free expressions evaluate without a document", "[formula][engine]")
     CHECK(list->text() == "[2,4]");
 
     // Nothing stands behind a reference here.
-    CHECK_FALSE(fixture.engine->evaluateExpression("A1 + 1", &error).has_value());
+    CHECK_FALSE(fixture.engine->evaluateExpression("A2 + 1", &error).has_value());
     CHECK_FALSE(error.empty());
     error.clear();
     CHECK_FALSE(fixture.engine->evaluateExpression("((1 + 2", &error).has_value());
@@ -880,26 +1138,30 @@ TEST_CASE("Free expressions evaluate without a document", "[formula][engine]")
 TEST_CASE("A free expression reads the tables it names", "[formula][engine]")
 {
     FormulaFixture fixture;
-    fixture.setValue(0, 0, 2);
-    fixture.setValue(1, 0, 3);
+    fixture.setValue(1, 0, 2);
+    fixture.setValue(2, 0, 3);
     std::string error;
 
     // Qualified by the table's name it resolves against the document.
-    const auto sum = fixture.engine->evaluateExpression("SUM(数据::A1:A2) * 2", &error);
+    const auto sum = fixture.engine->evaluateExpression("SUM(数据::A2:A3) * 2", &error);
     REQUIRE(sum.has_value());
     CHECK_NUM(*sum, 10);
     CHECK(error.empty());
-    const auto method = fixture.engine->evaluateExpression("数据::A1:A2.sum()", &error);
+    const auto method = fixture.engine->evaluateExpression("数据::A2:A3.sum()", &error);
     REQUIRE(method.has_value());
     CHECK_NUM(*method, 5);
-    const auto builtins = fixture.engine->evaluateExpression("CONCAT(数据::A1, \"!\")", &error);
+    const auto builtins = fixture.engine->evaluateExpression("CONCAT(数据::A2, \"!\")", &error);
     REQUIRE(builtins.has_value());
     CHECK(builtins->text() == "2!");
+    // A whole column of a named table, body rows only.
+    const auto column = fixture.engine->evaluateExpression("SUM(数据::A:A)", &error);
+    REQUIRE(column.has_value());
+    CHECK_NUM(*column, 5);
 
     // Unqualified, or naming a table that does not exist: nothing to read.
-    CHECK_FALSE(fixture.engine->evaluateExpression("A1 + 1", &error).has_value());
+    CHECK_FALSE(fixture.engine->evaluateExpression("A2 + 1", &error).has_value());
     CHECK_FALSE(error.empty());
-    CHECK_FALSE(fixture.engine->evaluateExpression("SUM(不存在::A1:A2)", &error).has_value());
+    CHECK_FALSE(fixture.engine->evaluateExpression("SUM(不存在::A2:A3)", &error).has_value());
     CHECK_FALSE(error.empty());
 }
 
@@ -909,77 +1171,81 @@ TEST_CASE("The built-in library is available to formulas", "[formula][engine][bu
 
     SECTION("aggregation skips text and blanks, and propagates errors")
     {
-        fixture.setValue(0, 0, 1);
-        fixture.setValue(1, 0, 2);
-        fixture.setText(2, 0, "三");
-        fixture.setValue(3, 0, 4);
-        REQUIRE_FORMULA(fixture, 0, 2, "SUM(A1:A5)");
-        REQUIRE_FORMULA(fixture, 1, 2, "AVG(A1:A4)");
-        REQUIRE_FORMULA(fixture, 2, 2, "COUNT(A1:A5)");
-        REQUIRE_FORMULA(fixture, 3, 2, "A1:A5.filter(v => v > 1).sum()");
-        CHECK_NUM(fixture.value(0, 2), 7);
+        fixture.setValue(1, 0, 1);
+        fixture.setValue(2, 0, 2);
+        fixture.setText(3, 0, "三");
+        fixture.setValue(4, 0, 4);
+        REQUIRE_FORMULA(fixture, 1, "SUM(A2:A6)");
+        REQUIRE_FORMULA(fixture, 2, "AVG(A2:A5)");
+        REQUIRE_FORMULA(fixture, 3, "COUNT(A2:A6)");
+        REQUIRE_FORMULA(fixture, 4, "A2:A6.filter(v => v > 1).sum()");
+        CHECK_NUM(fixture.value(1, 1), 7);
         CHECK_NEAR(fixture.value(1, 2), 7.0 / 3.0);
-        CHECK_NUM(fixture.value(2, 2), 3);
-        CHECK_NUM(fixture.value(3, 2), 6);
+        CHECK_NUM(fixture.value(1, 3), 3);
+        CHECK_NUM(fixture.value(1, 4), 6);
+        // Relative to every data row: the last one sums nothing but numbers too.
+        CHECK_NUM(fixture.value(9, 1), 7);
 
-        fixture.engine->setFormula(fixture.key(4, 0), "1 / 0", nullptr);
-        const RecalcReport report = fixture.engine->recalc({fixture.key(4, 0)});
-        // The error cell itself and the three formulas whose range reaches A5;
-        // AVG(A1:A4) is not affected.
-        REQUIRE(report.changedCells.size() == 4);
-        CHECK_ERR(fixture.value(0, 2), ErrorCode::DivByZero);
-        CHECK_ERR(fixture.value(3, 2), ErrorCode::DivByZero);
+        // An error lands in A6: every aggregation over the area shows it; AVG(A2:A5),
+        // which does not reach A6, is not affected.
+        cellAt(fixture, *fixture.table, 5, 0).value = CellValue::error(ErrorCode::DivByZero, "division by zero");
+        const RecalcReport report = fixture.engine->recalc({fixture.key(5, 0)});
+        REQUIRE(report.changedCells.size() == 27); // three columns, nine data rows
+        CHECK_ERR(fixture.value(1, 1), ErrorCode::DivByZero);
+        CHECK_ERR(fixture.value(1, 3), ErrorCode::DivByZero);
+        CHECK_ERR(fixture.value(1, 4), ErrorCode::DivByZero);
+        CHECK_NEAR(fixture.value(1, 2), 7.0 / 3.0);
     }
 
     SECTION("IFERROR catches what its first argument throws")
     {
-        fixture.setValue(0, 0, 4);
-        REQUIRE_FORMULA(fixture, 0, 1, "IFERROR(A1 / A2, \"除数为空\")");
-        REQUIRE_FORMULA(fixture, 1, 1, "ISERROR(A1 / A2)");
-        REQUIRE_FORMULA(fixture, 2, 1, "IFERROR(SUM(A1:A2), -1)");
-        CHECK_TEXT(fixture.value(0, 1), "除数为空");
-        CHECK(fixture.value(1, 1).boolean());
-        CHECK_NUM(fixture.value(2, 1), 4);
+        fixture.setValue(1, 0, 4);
+        REQUIRE_FORMULA(fixture, 1, "IFERROR(A2 / A3, \"除数为空\")");
+        REQUIRE_FORMULA(fixture, 2, "ISERROR(A2 / A3)");
+        REQUIRE_FORMULA(fixture, 3, "IFERROR(SUM(A2:A3), -1)");
+        CHECK_TEXT(fixture.value(1, 1), "除数为空");
+        CHECK(fixture.value(1, 2).boolean());
+        CHECK_NUM(fixture.value(1, 3), 4);
 
-        fixture.setValue(0, 0, 4);
-        fixture.setValue(1, 0, 2);
-        fixture.engine->recalc({fixture.key(1, 0)});
-        CHECK_NUM(fixture.value(0, 1), 2);
-        CHECK_FALSE(fixture.value(1, 1).boolean());
+        fixture.setValue(2, 0, 2);
+        fixture.engine->recalc({fixture.key(2, 0)});
+        CHECK_NUM(fixture.value(1, 1), 2);
+        CHECK_FALSE(fixture.value(1, 2).boolean());
     }
 
     SECTION("errors caught in JavaScript keep their code")
     {
-        fixture.engine->setFormula(fixture.key(0, 0), "1 / 0", nullptr);
-        REQUIRE(fixture.setFormula(0, 1, "try { A1 + 1; return \"ok\"; } catch (e) { return e.code; }"));
-        fixture.engine->recalc({fixture.key(0, 0)});
-        CHECK_TEXT(fixture.value(0, 1), "#DIV/0!");
+        cellAt(fixture, *fixture.table, 1, 0).value = CellValue::error(ErrorCode::DivByZero, "division by zero");
+        REQUIRE(fixture.setFormula(1, "try { A2 + 1; return \"ok\"; } catch (e) { return e.code; }"));
+        CHECK_TEXT(fixture.value(1, 1), "#DIV/0!");
     }
 
     SECTION("lookup and reference helpers see the range's shape")
     {
-        fixture.setValue(0, 0, 10);
-        fixture.setValue(1, 0, 20);
-        fixture.setValue(2, 0, 30);
-        REQUIRE_FORMULA(fixture, 0, 3, "ROWS(A1:A3) * 10 + COLS(A1:B2)");
-        REQUIRE_FORMULA(fixture, 1, 3, "ROW() * 100 + COL()");
-        REQUIRE_FORMULA(fixture, 2, 3, "INDEX(A1:A3, 2)");
-        CHECK_NUM(fixture.value(0, 3), 32);
-        CHECK_NUM(fixture.value(1, 3), 204);
-        CHECK_NUM(fixture.value(2, 3), 20);
+        fixture.setValue(1, 0, 10);
+        fixture.setValue(2, 0, 20);
+        fixture.setValue(3, 0, 30);
+        REQUIRE_FORMULA(fixture, 3, "ROWS(A2:A4) * 10 + COLS(A2:B3)");
+        REQUIRE_FORMULA(fixture, 2, "ROW() * 100 + COL()");
+        REQUIRE_FORMULA(fixture, 4, "INDEX(A2:A4, 2)");
+        CHECK_NUM(fixture.value(1, 3), 32);
+        // Row 2, the third column.
+        CHECK_NUM(fixture.value(1, 2), 203);
+        CHECK_NUM(fixture.value(2, 2), 303);
+        CHECK_NUM(fixture.value(1, 4), 20);
     }
 
     SECTION("volatile formulas are recomputed by a full recalculation")
     {
-        REQUIRE_FORMULA(fixture, 0, 0, "RAND()");
-        const double first = fixture.value(0, 0).number();
+        REQUIRE_FORMULA(fixture, 0, "RAND()");
+        const double first = fixture.value(1, 0).number();
         CHECK(first >= 0.0);
         CHECK(first < 1.0);
         const RecalcReport report = fixture.engine->recalc({fixture.key(5, 5)});
         CHECK(report.evaluated == 0);
         const RecalcReport all = fixture.engine->recalcAll();
-        CHECK(all.evaluated == 1);
-        CHECK(fixture.value(0, 0).number() != first);
+        CHECK(all.evaluated == 9);
+        CHECK(fixture.value(1, 0).number() != first);
     }
 
     SECTION("completion offers functions, not plumbing")

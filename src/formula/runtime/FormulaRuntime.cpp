@@ -37,6 +37,17 @@ std::vector<std::string>& builtinNamesStorage()
     return names;
 }
 
+// Every global the sandbox has once the built-ins are loaded, filled by the
+// first sandbox.
+std::vector<std::string>& globalNamesStorage()
+{
+    static std::vector<std::string> names;
+    return names;
+}
+
+// How many compiled column formulas are kept; a document rarely has more.
+constexpr std::size_t kCompiledCacheLimit = 512;
+
 // Cell positions of a RangeView, fixed when the range was created.
 struct RangeData {
     core::EntityId gridId = core::kInvalidId;
@@ -147,6 +158,10 @@ struct FormulaRuntime::Impl {
     JSValue errorProto = JS_UNDEFINED;
     JSValue cellFn = JS_UNDEFINED;
     JSValue rangeFn = JS_UNDEFINED;
+    // The wrapper functions of column formulas, by program text. They belong
+    // to the cache, not to the operation that compiled them.
+    std::unordered_map<std::string, JSValue> compiled;
+    std::deque<std::string> compiledOrder;
     // Evaluated custom modules; they stay alive as long as their exports.
     std::vector<JSValue> loadedModules;
     std::vector<std::string> userGlobals;
@@ -172,6 +187,9 @@ struct FormulaRuntime::Impl {
             return;
         }
         releaseOwned();
+        for (const auto& [program, function] : compiled) {
+            JS_FreeValue(ctx, function);
+        }
         for (JSValue module : loadedModules) {
             JS_FreeValue(ctx, module);
         }
@@ -284,7 +302,8 @@ struct FormulaRuntime::Impl {
 
     // The grid and rectangle of the reference named by the first argument of
     // a host call. Throws a FormulaError and returns null when the reference
-    // no longer resolves.
+    // no longer resolves (a deleted table, column or cell). The bounds are
+    // empty — not an error — for a row offset past the first or last data row.
     const core::Grid* resolveSlot(int argc, JSValueConst* argv, std::optional<ReferenceBounds>& bounds)
     {
         std::int32_t slot = 0;
@@ -313,12 +332,34 @@ struct FormulaRuntime::Impl {
         return grid;
     }
 
+    // The wrapper function of a column formula, compiled on first use.
+    // JS_EXCEPTION when the formula does not compile; never caches a failure.
+    JSValue wrapper(const std::string& program)
+    {
+        if (const auto it = compiled.find(program); it != compiled.end()) {
+            return it->second;
+        }
+        JSValue function = JS_Eval(ctx, program.c_str(), program.size(), "<formula>", kGlobalFlags);
+        if (JS_IsException(function)) {
+            return function;
+        }
+        if (compiled.size() >= kCompiledCacheLimit) {
+            const std::string oldest = compiledOrder.front();
+            compiledOrder.pop_front();
+            JS_FreeValue(ctx, compiled[oldest]);
+            compiled.erase(oldest);
+        }
+        compiledOrder.push_back(program);
+        compiled.emplace(program, function);
+        return function;
+    }
+
     JSValue cellToJs(const core::Grid& grid, int rowPos, int colPos)
     {
         const core::CellValue& value = grid.valueAt(rowPos, colPos);
         switch (value.type()) {
         case core::CellValueType::Empty:
-        case core::CellValueType::Formula: return JS_NULL;
+        case core::CellValueType::Computed: return JS_NULL;
         case core::CellValueType::Number:
         case core::CellValueType::Duration: return JS_NewFloat64(ctx, value.number());
         case core::CellValueType::Boolean: return JS_NewBool(ctx, value.boolean());
@@ -498,7 +539,10 @@ struct FormulaRuntime::Impl {
         std::vector<std::string> names;
         JSPropertyEnum* entries = nullptr;
         std::uint32_t count = 0;
-        if (JS_GetOwnPropertyNames(ctx, &entries, &count, object, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+        // Every own string property, enumerable or not: the JavaScript
+        // globals (Date, Math, ...) are not enumerable, and a column titled
+        // like one of them has to be bracketed in a formula (doc 04 section 2.4).
+        if (JS_GetOwnPropertyNames(ctx, &entries, &count, object, JS_GPN_STRING_MASK) < 0) {
             clearException();
             return names;
         }
@@ -600,7 +644,11 @@ struct FormulaRuntime::Impl {
             clearException();
         }
         JS_FreeValue(ctx, loaded);
-        rememberBuiltinNames(ctx, before, global, globalNames(global));
+        std::vector<std::string> names = globalNames(global);
+        rememberBuiltinNames(ctx, before, global, names);
+        if (globalNamesStorage().empty() && !names.empty()) {
+            globalNamesStorage() = std::move(names);
+        }
 
         JSValue rangeClassValue = own(JS_GetPropertyStr(ctx, global, "RangeView"));
         JSValue errorClassValue = own(JS_GetPropertyStr(ctx, global, "FormulaError"));
@@ -631,7 +679,10 @@ FormulaRuntime::Impl& self(JSContext* ctx)
     return *static_cast<FormulaRuntime::Impl*>(JS_GetContextOpaque(ctx));
 }
 
-// __C(slot): the value of one cell. Reading an error cell throws.
+// __C(slot): the value of one cell — by its name, or the row so many rows up
+// or down of the formula's own column. Reading an error cell throws; a row
+// offset past the first or last data row reads as null, so that "余额$1 ?? 0"
+// handles the edge of the table.
 JSValue cellFunction(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
 {
     FormulaRuntime::Impl& impl = self(ctx);
@@ -639,6 +690,9 @@ JSValue cellFunction(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv,
     const core::Grid* grid = impl.resolveSlot(argc, argv, bounds);
     if (grid == nullptr) {
         return JS_EXCEPTION;
+    }
+    if (bounds->isEmpty()) {
+        return JS_NULL;
     }
     if (!bounds->isSingleCell()) {
         return impl.throwCellError(core::ErrorCode::Value, "此处需要单个单元格，而不是区域");
@@ -814,6 +868,11 @@ const std::vector<std::string>& FormulaRuntime::builtinNames()
     return builtinNamesStorage();
 }
 
+const std::vector<std::string>& FormulaRuntime::globalNames()
+{
+    return globalNamesStorage();
+}
+
 EvalOutcome FormulaRuntime::evaluate(const FormulaIr& ir, const Location& where)
 {
     EvalOutcome outcome;
@@ -837,13 +896,12 @@ EvalOutcome FormulaRuntime::evaluate(const FormulaIr& ir, const Location& where)
     impl.beginScript(settings_.timeoutMs);
     impl.ir = &ir;
     impl.where = where;
-    JSValue function = JS_Eval(impl.ctx, program.c_str(), program.size(), "<formula>", kGlobalFlags);
+    JSValue function = impl.wrapper(program);
     if (JS_IsException(function)) {
         outcome.value = impl.takeException(lineOffset);
     } else {
         JSValueConst arguments[2] = {impl.cellFn, impl.rangeFn};
         JSValue result = JS_Call(impl.ctx, function, JS_UNDEFINED, 2, arguments);
-        JS_FreeValue(impl.ctx, function);
         if (JS_IsException(result)) {
             outcome.value = impl.takeException(lineOffset);
         } else {
@@ -856,6 +914,29 @@ EvalOutcome FormulaRuntime::evaluate(const FormulaIr& ir, const Location& where)
     impl.endScript();
     impl.releaseOwned();
     return outcome;
+}
+
+core::CellValue FormulaRuntime::syntaxErrorOf(const FormulaIr& ir)
+{
+    Impl& impl = *impl_;
+    if (impl.ctx == nullptr) {
+        return core::CellValue::error(core::ErrorCode::RuntimeError, "无法创建脚本沙箱");
+    }
+    JS_UpdateStackTop(impl.rt);
+
+    // The wrapper of evaluate(), line for line, so that an error names the
+    // same line of the formula.
+    const int lineOffset = ir.blockMode ? 1 : 2;
+    const std::string body = FormulaCompiler::executable(ir);
+    const std::string program = ir.blockMode
+        ? "(function(__C, __R) {\"use strict\";\n" + body + "\n})"
+        : "(function(__C, __R) {\"use strict\";\nreturn (\n" + body + "\n);\n})";
+    JSValue function = JS_Eval(impl.ctx, program.c_str(), program.size(), "<formula>", kGlobalFlags);
+    if (JS_IsException(function)) {
+        return impl.takeException(lineOffset);
+    }
+    JS_FreeValue(impl.ctx, function);
+    return {};
 }
 
 FormulaRuntime::ScriptLoadResult FormulaRuntime::loadCustomFunctions(const std::vector<core::CustomFunction>& modules)

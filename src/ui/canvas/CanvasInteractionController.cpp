@@ -11,8 +11,9 @@
 #include "core/model/CanvasObject.h"
 #include "core/model/Sheet.h"
 #include "core/model/Table.h"
+#include "core/util/ColumnLabel.h"
+#include "core/util/Text.h"
 #include "formula/transpiler/FormulaCompiler.h"
-#include "formula/transpiler/FormulaIr.h"
 #include "ui/canvas/CanvasScene.h"
 #include "ui/canvas/CanvasView.h"
 #include "ui/canvas/CellInput.h"
@@ -25,6 +26,7 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QTimer>
 
@@ -36,6 +38,9 @@
 namespace ousia::ui {
 
 namespace {
+
+// What the user is told when trying to type into a cell a column formula computes.
+constexpr const char* const kComputedCellMessage = "公式列的数据行是计算结果，不能直接修改；请编辑该列的公式";
 
 // Geometry of the cell controls inside a cell, mirroring the painter of
 // TableGraphicsItem (the helpers there are file-local).
@@ -109,6 +114,10 @@ CanvasInteractionController::CanvasInteractionController(app::DocumentSession& s
     , view_(view)
 {
     connect(&view_, &CanvasView::viewportMoved, this, &CanvasInteractionController::repositionEditors);
+    confirm_ = [this](const QString& title, const QString& text) {
+        return QMessageBox::question(view_.viewport(), title, text, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+            == QMessageBox::Yes;
+    };
 }
 
 CanvasInteractionController::~CanvasInteractionController() = default;
@@ -424,7 +433,10 @@ void CanvasInteractionController::repairAfterEvents(const std::vector<core::Docu
             const int rowTotal = grid->rowCount();
             const int colTotal = grid->colCount();
             bool grew = false;
-            if (event.kind == core::DocumentChangeEvent::Kind::RowsChanged && !event.rowIds.empty()) {
+            // Only rows new to the table grow the selection; a record event
+            // may name every row (the table was renumbered).
+            if (event.kind == core::DocumentChangeEvent::Kind::RowsChanged && !event.rowIds.empty()
+                && event.rowChange == core::DocumentChangeEvent::RowChange::Inserted) {
                 // The inserted rows are contiguous: find where they went.
                 int first = rowTotal;
                 for (const core::EntityId rowId : event.rowIds) {
@@ -447,7 +459,8 @@ void CanvasInteractionController::repairAfterEvents(const std::vector<core::Docu
                     }
                     grew = true;
                 }
-            } else if (event.kind == core::DocumentChangeEvent::Kind::ColsChanged && !event.colIds.empty()) {
+            } else if (event.kind == core::DocumentChangeEvent::Kind::ColsChanged && !event.colIds.empty()
+                && event.colChange == core::DocumentChangeEvent::ColumnChange::Inserted) {
                 int first = colTotal;
                 for (const core::EntityId colId : event.colIds) {
                     const int pos = grid->colPos(colId);
@@ -562,10 +575,10 @@ void CanvasInteractionController::finishEditing(bool commit)
         }
     }
     if (formula_ != nullptr && formula_->isEditing()) {
-        const QString source = formula_->source();
-        const core::CellKey key = formula_->cell();
         if (commit) {
-            storeFormula(key, source);
+            const core::ColumnKey column = formula_->column();
+            const QString source = formula_->source();
+            storeColumnFormula(column, source);
         }
         closeFormula();
     }
@@ -580,8 +593,8 @@ void CanvasInteractionController::ensureInlineEditor()
     connect(inline_, &InlineCellEditor::committed, this, [this](const QString& text) { commitInlineText(text); });
     connect(inline_, &InlineCellEditor::cancelled, this, [this] { closeInline(); });
     connect(inline_, &InlineCellEditor::textEdited, this, [this](const QString& text) {
-        // "=" as the first character switches to the formula editor (PRD
-        // section 4.3). Deferred so that open() can finish first.
+        // "=" as the first character switches to the column formula editor
+        // (doc 01 section 5). Deferred so that open() can finish first.
         if (editTarget_ == EditTarget::Cell && text == QStringLiteral("=")
             && (formula_ == nullptr || !formula_->isEditing())) {
             const int row = editRow_;
@@ -614,6 +627,12 @@ void CanvasInteractionController::startCellEdit(int row, int col, const QString&
     if (!clampCell(item, row, col)) {
         return;
     }
+    if (item->grid().isComputed(row, col)) {
+        // The data rows of a formula column are computed: what there is to
+        // edit is the formula of the column.
+        startFormulaEdit(row, col, QString());
+        return;
+    }
     if (formula_ != nullptr && formula_->isEditing()) {
         closeFormula();
     }
@@ -633,50 +652,151 @@ void CanvasInteractionController::startCellEdit(int row, int col, const QString&
     inline_->open(cellViewportRect(item, row, col), text, view_.transform().m11(), selectAllText);
 }
 
-void CanvasInteractionController::startFormulaEdit(int row, int col, const QString& source)
+void CanvasInteractionController::startFormulaEdit(int row, int col, const QString& typed)
 {
     const TableGraphicsItem* item = scene() != nullptr ? scene()->tableItem(selection_.activeTable) : nullptr;
-    if (item == nullptr || item->table() == nullptr) {
+    if (item == nullptr) {
         return;
     }
-    if (!clampCell(item, row, col)) {
+    editColumnFormula(item->id(), col, row, typed);
+}
+
+void CanvasInteractionController::editColumnFormula(core::EntityId tableId, int col, int row, const QString& typed)
+{
+    const TableGraphicsItem* item = scene() != nullptr ? scene()->tableItem(tableId) : nullptr;
+    const core::Table* table = item != nullptr ? item->table() : nullptr;
+    // Query tables are laid out by the query: no column of theirs has a formula.
+    if (table == nullptr || col < 0 || col >= table->colCount()) {
         return;
     }
-    const core::CellKey key = cellKeyOf(item, row, col);
+    // The preview needs a data row; anything else leaves the choice to the editor.
+    if (row < 0 || row >= table->rowCount() || !table->isBodyRow(row)) {
+        row = -1;
+    }
     editTarget_ = EditTarget::Cell;
-    editTableId_ = item->id();
+    editTableId_ = tableId;
     editRow_ = row;
     editCol_ = col;
     if (inline_ != nullptr) {
         inline_->close();
     }
-    if (formula_ == nullptr) {
-        formula_ = new FormulaPopupEditor(session_, view_.viewport());
-        formula_->setObjectName("formulaEditor");
-        connect(formula_, &FormulaPopupEditor::committed, this, [this](const QString& formulaSource) {
-            storeFormula(formula_->cell(), formulaSource);
-            closeFormula();
-        });
-        connect(formula_, &FormulaPopupEditor::cancelled, this, [this] { closeFormula(); });
-        connect(formula_, &FormulaPopupEditor::referencesChanged, this,
-            [this](const std::vector<ReferenceHighlight>& refs) {
-                highlights_ = refs;
-                if (CanvasScene* current = scene()) {
-                    current->showReferenceHighlights(refs);
-                }
-            });
-        connect(formula_, &FormulaPopupEditor::referenceActivated, this, [this](int slot) {
-            for (ReferenceHighlight& highlight : highlights_) {
-                highlight.active = highlight.slot == slot;
-            }
-            if (CanvasScene* current = scene()) {
-                current->showReferenceHighlights(highlights_);
-            }
-        });
+    ensureFormulaEditor();
+
+    // The selection shows what is being edited: the cell of the preview row,
+    // or the whole column.
+    selection_.activeTable = tableId;
+    selection_.objects.clear();
+    if (row >= 0) {
+        setCellSelection(row, col, row, col);
+    } else {
+        setCellSelection(0, col, table->rowCount() - 1, col);
     }
+    emitSelection();
     state_ = State::EditingFormula;
     setEditingState(true);
-    formula_->open(key, cellViewportRect(item, row, col), source);
+
+    // What the user typed so far stands in for the formula the column has.
+    const core::Table::Column* column = table->column(table->colIdAt(col));
+    const QString stored = QString::fromStdString(column != nullptr ? column->formulaSource : std::string());
+    formula_->setZoom(view_.transform().m11());
+    formula_->open(core::ColumnKey{tableId, table->colIdAt(col)}, row, formulaAnchor(), !typed.isEmpty() ? typed : stored);
+}
+
+void CanvasInteractionController::ensureFormulaEditor()
+{
+    if (formula_ != nullptr) {
+        return;
+    }
+    formula_ = new FormulaPopupEditor(session_, view_.viewport());
+    connect(formula_, &FormulaPopupEditor::committed, this, [this](const QString& source) {
+        const core::ColumnKey column = formula_->column();
+        storeColumnFormula(column, source);
+        closeFormula();
+    });
+    connect(formula_, &FormulaPopupEditor::cleared, this, [this] {
+        const core::ColumnKey column = formula_->column();
+        closeFormula();
+        clearColumnFormula(column.tableId, formula_->where().colPos);
+    });
+    connect(formula_, &FormulaPopupEditor::cancelled, this, [this] { closeFormula(); });
+    connect(formula_, &FormulaPopupEditor::referencesChanged, this,
+        [this](const std::vector<ReferenceHighlight>& refs) {
+            highlights_ = refs;
+            if (CanvasScene* current = scene()) {
+                current->showReferenceHighlights(refs);
+            }
+        });
+    connect(formula_, &FormulaPopupEditor::referenceActivated, this, [this](int slot) {
+        for (ReferenceHighlight& highlight : highlights_) {
+            highlight.active = highlight.slot == slot;
+        }
+        if (CanvasScene* current = scene()) {
+            current->showReferenceHighlights(highlights_);
+        }
+    });
+}
+
+void CanvasInteractionController::clearColumnFormula(core::EntityId tableId, int col)
+{
+    const core::Table* table = session_.model().tableById(tableId);
+    if (table == nullptr || col < 0 || col >= table->colCount()) {
+        return;
+    }
+    const core::ColumnKey column{tableId, table->colIdAt(col)};
+    const core::Table::Column* edited = table->column(column.colId);
+    if (edited != nullptr && edited->isFormula()) {
+        session_.execute(std::make_unique<app::SetColumnFormulaCommand>(column, std::string()));
+    }
+}
+
+void CanvasInteractionController::storeColumnFormula(const core::ColumnKey& column, const QString& source)
+{
+    const core::Table* table = session_.model().tableById(column.tableId);
+    const core::Table::Column* edited = table != nullptr ? table->column(column.colId) : nullptr;
+    if (edited == nullptr) {
+        return;
+    }
+    const std::string text = core::trimCopy(source.toStdString());
+    if (text.empty()) {
+        // An empty formula is no formula: the column is a data column again.
+        if (edited->isFormula()) {
+            clearColumnFormula(column.tableId, table->colPos(column.colId));
+        }
+        return;
+    }
+
+    // From now on the data rows of the column show what the formula computes:
+    // typed data has to go, so the user is asked first (doc 01 section 5).
+    if (!edited->isFormula()) {
+        const int colPos = table->colPos(column.colId);
+        bool hasData = false;
+        for (int row = table->firstBodyRow(); row < table->rowCount() - table->footerRows() && !hasData; ++row) {
+            hasData = !table->valueAt(row, colPos).isEmpty();
+        }
+        if (hasData) {
+            const QString title = QString::fromUtf8("转换为公式列");
+            const QString message = QString::fromUtf8("“%1”列已有手动输入的数据。\n设置为公式列后，该列的数据行全部由公式计算，"
+                                                      "现有数据将被清除（可以撤销）。\n是否继续？")
+                                        .arg(QString::fromStdString(core::columnLabel(colPos)));
+            if (!confirm_(title, message)) {
+                return;
+            }
+        }
+    }
+    // A source that does not compile stays in the column and shows #SYNTAX!,
+    // as the editor leaves it (doc 01 section 6).
+    session_.execute(std::make_unique<app::SetColumnFormulaCommand>(column, text, /*allowInvalid=*/true));
+}
+
+QRectF CanvasInteractionController::formulaAnchor() const
+{
+    const TableGraphicsItem* item = scene() != nullptr ? scene()->tableItem(editTableId_) : nullptr;
+    if (item == nullptr) {
+        return {};
+    }
+    // Under the cell the user was in; else under the strip cell of the column.
+    const QRectF local = editRow_ >= 0 ? item->cellRect(editRow_, editCol_) : item->columnStripRect(editCol_);
+    return view_.mapFromScene(item->mapRectToScene(local)).boundingRect();
 }
 
 void CanvasInteractionController::startTextBoxEdit(CanvasObjectItem* item)
@@ -762,14 +882,6 @@ void CanvasInteractionController::commitTextBoxText(const QString& text)
     closeInline();
 }
 
-void CanvasInteractionController::storeFormula(const core::CellKey& key, const QString& source)
-{
-    // A source that does not compile stays in the cell as #SYNTAX!, as the
-    // editor leaves it (PRD section 6).
-    session_.execute(std::make_unique<app::SetFormulasCommand>(
-        std::vector{std::make_pair(key, source.toStdString())}, /*allowInvalid=*/true));
-}
-
 void CanvasInteractionController::repositionEditors()
 {
     const double zoom = view_.transform().m11();
@@ -780,9 +892,7 @@ void CanvasInteractionController::repositionEditors()
     }
     if (formula_ != nullptr && formula_->isEditing()) {
         formula_->setZoom(zoom);
-        if (const TableGraphicsItem* item = scene() != nullptr ? scene()->tableItem(editTableId_) : nullptr) {
-            formula_->moveAbove(cellViewportRect(item, editRow_, editCol_));
-        }
+        formula_->moveAbove(formulaAnchor());
     }
     if (title_ != nullptr && title_->isVisible()) {
         if (const TableGraphicsItem* item = scene() != nullptr ? scene()->tableItem(titleEditId_) : nullptr) {
@@ -944,14 +1054,14 @@ bool CanvasInteractionController::onKeyDown(QKeyEvent* event)
     case Qt::Key_F2:
     case Qt::Key_Enter:
     case Qt::Key_Return: {
-        // A formula opens in the floating formula editor (PRD section 6.1);
-        // anything else is edited in the cell.
-        const core::CellKey key = cellKeyOf(item, selection_.currentRow, selection_.currentCol);
-        const core::Cell* cell = item->table() != nullptr ? item->table()->cell(key.rowId, key.colId) : nullptr;
-        if (cell != nullptr && cell->isFormula()) {
-            startFormulaEdit(selection_.currentRow, selection_.currentCol, QString::fromStdString(cell->formula));
+        // The data rows of a formula column open the formula of the column
+        // (doc 01 section 5); anything else is edited in the cell.
+        const int row = selection_.currentRow;
+        const int col = selection_.currentCol;
+        if (item->table() != nullptr && item->grid().isComputed(row, col)) {
+            startFormulaEdit(row, col, QString());
         } else {
-            startCellEdit(selection_.currentRow, selection_.currentCol, QString(), event->key() != Qt::Key_F2);
+            startCellEdit(row, col, QString(), event->key() != Qt::Key_F2);
         }
         return true;
     }
@@ -968,7 +1078,19 @@ bool CanvasInteractionController::onKeyDown(QKeyEvent* event)
     // A printable character starts an edit with that character.
     const QString typed = event->text();
     if (!typed.isEmpty() && typed.at(0).isPrint() && !control) {
-        startCellEdit(selection_.currentRow, selection_.currentCol, typed, false);
+        const int row = selection_.currentRow;
+        const int col = selection_.currentCol;
+        if (item->table() != nullptr && item->grid().isComputed(row, col)) {
+            // Nothing can be typed into what a column formula computes: "="
+            // goes on in the formula of the column, the rest is refused.
+            if (typed == QStringLiteral("=")) {
+                startFormulaEdit(row, col, QString());
+            } else {
+                emit messageRaised(QString::fromUtf8(kComputedCellMessage));
+            }
+            return true;
+        }
+        startCellEdit(row, col, typed, false);
         return true;
     }
     return false;
@@ -996,6 +1118,7 @@ void CanvasInteractionController::onContextMenu(QContextMenuEvent* event)
                 wholeRow = row >= 0 && clampCell(item, row, col);
                 break;
             case TableGraphicsItem::Zone::ColumnAxis:
+            case TableGraphicsItem::Zone::FormulaBadge:
                 wholeColumn = col >= 0 && clampCell(item, row, col);
                 break;
             default:
@@ -1050,17 +1173,32 @@ void CanvasInteractionController::onPress(QMouseEvent* event)
     const Pick pick = pickAt(viewportPos);
 
     if (formula_ != nullptr && formula_->isEditing()) {
-        // While the formula editor is open, a press on any table's cells picks
-        // a reference; a click elsewhere does not end the edit (PRD section 6).
-        if (pick.table != nullptr && pick.hit.isCell()) {
-            state_ = State::PickingFormulaRef;
-            drag_ = Drag{};
-            drag_.pickItem = pick.table;
-            drag_.tableId = pick.table->id();
+        // While the column formula editor is open, a press on any table's
+        // cells picks a rectangle by its name; on a column strip, a column —
+        // relative to the row being computed when it is a column of the
+        // formula's own table; on a row strip of that table, the row the
+        // preview computes (doc 01 section 6). A click elsewhere does not end
+        // the edit.
+        if (pick.table == nullptr) {
+            return;
+        }
+        using Zone = TableGraphicsItem::Zone;
+        state_ = State::PickingFormulaRef;
+        drag_ = Drag{};
+        drag_.pickItem = pick.table;
+        drag_.tableId = pick.table->id();
+        drag_.startScene = pick.scenePos;
+        drag_.lastScene = pick.scenePos;
+        if (pick.hit.zone == Zone::ColumnAxis || pick.hit.zone == Zone::FormulaBadge) {
+            drag_.pickColumn = true;
+            drag_.anchorCol = std::max(pick.hit.col, 0);
+            drag_.pickCol = drag_.anchorCol;
+        } else if (pick.hit.zone == Zone::RowAxis && pick.table->id() == editTableId_ && pick.hit.row >= 0) {
+            drag_.isRowAxis = true;
+            drag_.anchorRow = pick.hit.row;
+        } else if (pick.hit.isCell()) {
             drag_.anchorRow = pick.hit.row;
             drag_.anchorCol = pick.hit.col;
-            drag_.startScene = pick.scenePos;
-            drag_.lastScene = pick.scenePos;
             if (clampCell(pick.table, drag_.anchorRow, drag_.anchorCol)) {
                 selection_.activeTable = pick.table->id();
                 setCellSelection(drag_.anchorRow, drag_.anchorCol, drag_.anchorRow, drag_.anchorCol);
@@ -1159,9 +1297,14 @@ void CanvasInteractionController::handleControlPress(const Pick& pick, const QPo
         return;
     }
     const core::CellKey key = cellKeyOf(item, row, col);
+    if (table->isComputed(row, col)) {
+        // The value is what the column's formula computes: no control changes it.
+        emit messageRaised(QString::fromUtf8(kComputedCellMessage));
+        return;
+    }
     const core::CellFormat format = formatOf(key);
     const core::Cell* cell = table->cell(key.rowId, key.colId);
-    const core::CellValue value = cell != nullptr ? cell->effectiveValue() : core::CellValue{};
+    const core::CellValue value = cell != nullptr ? cell->value : core::CellValue{};
     const double current = value.numeric().value_or(format.options.min);
 
     switch (pick.hit.control) {
@@ -1261,6 +1404,16 @@ void CanvasInteractionController::handleTablePress(const Pick& pick, Qt::Keyboar
         drag_.startScene = pick.scenePos;
         drag_.lastScene = pick.scenePos;
         session_.breakMerge();
+        return;
+    }
+
+    case Zone::FormulaBadge: {
+        // The fx badge of a column opens the formula of that column (doc 01 section 4).
+        if (pick.hit.col < 0 || pick.hit.col >= item->grid().colCount()) {
+            return;
+        }
+        selection_.objects.clear();
+        editColumnFormula(id, pick.hit.col);
         return;
     }
 
@@ -1683,10 +1836,31 @@ void CanvasInteractionController::onMove(QMouseEvent* event)
     }
     case State::PickingFormulaRef: {
         TableGraphicsItem* item = drag_.pickItem;
-        if (item == nullptr) {
+        if (item == nullptr || formula_ == nullptr || !formula_->isEditing()) {
             return;
         }
         const QPointF local = item->mapFromScene(scenePos);
+        if (drag_.isRowAxis) {
+            // Along the row strips of the formula's table the preview follows.
+            int row = item->rowAt(local.y());
+            int col = 0;
+            if (clampCell(item, row, col) && item->grid().isBodyRow(row)) {
+                drag_.anchorRow = row;
+                if (formula_->where().rowPos != row) {
+                    formula_->setPreviewRow(row);
+                }
+            }
+            break;
+        }
+        if (drag_.pickColumn) {
+            // Several columns make a range of them.
+            int row = 0;
+            int col = item->columnAt(local.x());
+            if (clampCell(item, row, col)) {
+                drag_.pickCol = col;
+            }
+            break;
+        }
         int row = item->rowAt(local.y());
         int col = item->columnAt(local.x());
         if (!clampCell(item, row, col)) {
@@ -1720,9 +1894,6 @@ void CanvasInteractionController::onMove(QMouseEvent* event)
         const core::EntityId colId = item->grid().colIdAt(drag_.sliderCol);
         core::Cell& previewCell = table->cellOrCreate(rowId, colId);
         previewCell.value = core::CellValue::number(value);
-        previewCell.cached = core::CellValue{};
-        previewCell.formula.clear();
-        previewCell.formulaIr.clear();
         item->update();
         break;
     }
@@ -1906,33 +2077,48 @@ void CanvasInteractionController::onRelease(QMouseEvent* event)
     case State::PickingFormulaRef: {
         TableGraphicsItem* item = drag_.pickItem;
         if (item != nullptr && formula_ != nullptr && formula_->isEditing()) {
-            int row1 = drag_.anchorRow;
-            int col1 = drag_.anchorCol;
-            const QPointF local = item->mapFromScene(scenePos);
-            int row2 = item->rowAt(local.y());
-            int col2 = item->columnAt(local.x());
-            if (clampCell(item, row2, col2)) {
-                const formula::FormulaCompiler::CellRect rect{std::min(row1, row2), std::min(col1, col2),
-                    std::max(row1, row2), std::max(col1, col2), false, false};
-                const core::CellKey key = formula_->cell();
-                if (core::Table* formulaTable = session_.model().tableById(key.tableId); formulaTable != nullptr) {
-                    const formula::Location where{key.tableId, formulaTable->rowPos(key.rowId),
-                        formulaTable->colPos(key.colId)};
-                    const std::string text = formula::FormulaCompiler::referenceText(session_.model(), where, item->id(),
-                        rect, formula::FormulaCompiler::ReferenceLocks{}, false);
+            const formula::Location where = formula_->where();
+            if (drag_.isRowAxis) {
+                // A row strip of the formula's table chose the row the preview
+                // computes; the panel now opens under that cell.
+                editRow_ = formula_->where().rowPos;
+                setCellSelection(editRow_, where.colPos, editRow_, where.colPos);
+                formula_->moveAbove(formulaAnchor());
+            } else if (drag_.pickColumn) {
+                // A column of the formula's own table is relative to the row
+                // being computed; any other column is named by its table.
+                const int col1 = std::min(drag_.anchorCol, drag_.pickCol);
+                const int col2 = std::max(drag_.anchorCol, drag_.pickCol);
+                std::string text;
+                if (item->id() == where.tableId && col1 == col2) {
+                    text = formula::FormulaCompiler::columnReferenceText(session_.model(), where, col1);
+                } else {
+                    formula::FormulaCompiler::CellRect rect{0, col1, 0, col2};
+                    rect.wholeColumns = true;
+                    text = formula::FormulaCompiler::referenceText(session_.model(), where, item->id(), rect);
+                }
+                if (!text.empty()) {
+                    formula_->insertReference(QString::fromStdString(text));
+                }
+            } else {
+                int row1 = drag_.anchorRow;
+                int col1 = drag_.anchorCol;
+                const QPointF local = item->mapFromScene(scenePos);
+                int row2 = item->rowAt(local.y());
+                int col2 = item->columnAt(local.x());
+                if (clampCell(item, row2, col2)) {
+                    const formula::FormulaCompiler::CellRect rect{std::min(row1, row2), std::min(col1, col2),
+                        std::max(row1, row2), std::max(col1, col2)};
+                    const std::string text = formula::FormulaCompiler::referenceText(session_.model(), where, item->id(), rect);
                     if (!text.empty()) {
                         formula_->insertReference(QString::fromStdString(text));
                     }
                 }
             }
-            // The selection returns to the cell being edited.
-            if (core::Table* formulaTable = session_.model().tableById(formula_->cell().tableId);
-                formulaTable != nullptr) {
-                const int row = formulaTable->rowPos(formula_->cell().rowId);
-                const int col = formulaTable->colPos(formula_->cell().colId);
-                if (row >= 0 && col >= 0) {
-                    setCellSelection(row, col, row, col);
-                }
+            // The selection returns to the cell whose value the preview computes.
+            selection_.activeTable = where.tableId;
+            if (where.rowPos >= 0 && where.colPos >= 0) {
+                setCellSelection(where.rowPos, where.colPos, where.rowPos, where.colPos);
             }
         }
         state_ = State::EditingFormula;
@@ -1949,7 +2135,6 @@ void CanvasInteractionController::onRelease(QMouseEvent* event)
             // Roll the preview back, then store the final value.
             core::Cell& previewCell = table->cellOrCreate(rowId, colId);
             previewCell.value = core::CellValue::number(drag_.sliderOriginal);
-            previewCell.cached = core::CellValue{};
             if (previewCell.isBlank()) {
                 table->pruneCell(rowId, colId);
             }
@@ -1965,7 +2150,11 @@ void CanvasInteractionController::onRelease(QMouseEvent* event)
     }
 
     default:
-        state_ = State::Idle;
+        // An editor opened on the press (the fx badge of a column) keeps the
+        // state it set.
+        if (state_ != State::EditingFormula && state_ != State::EditingText) {
+            state_ = State::Idle;
+        }
         break;
     }
 }
@@ -1993,16 +2182,20 @@ void CanvasInteractionController::onDoubleClick(QMouseEvent* event)
     selection_.activeTable = pick.table->id();
     emitSelection();
     switch (pick.hit.zone) {
+    case TableGraphicsItem::Zone::FormulaBadge:
+        // The same click as a single one on the badge.
+        if (pick.hit.col >= 0) {
+            startFormulaEdit(-1, pick.hit.col, QString());
+        }
+        return;
     case TableGraphicsItem::Zone::Cell: {
         if (pick.hit.row < 0 || pick.hit.col < 0) {
             return;
         }
-        const core::CellKey key = cellKeyOf(pick.table, pick.hit.row, pick.hit.col);
-        const core::Table* table = session_.model().tableById(key.tableId);
-        const core::Cell* cell = table != nullptr ? table->cell(key.rowId, key.colId) : nullptr;
-        if (cell != nullptr && cell->isFormula()) {
-            // Double-clicking a formula cell opens the formula editor.
-            startFormulaEdit(pick.hit.row, pick.hit.col, QString::fromStdString(cell->formula));
+        if (pick.table->table() != nullptr && pick.table->grid().isComputed(pick.hit.row, pick.hit.col)) {
+            // Double-clicking what a column formula computes opens the
+            // formula of the column (doc 01 section 5).
+            startFormulaEdit(pick.hit.row, pick.hit.col, QString());
         } else {
             setCellSelection(pick.hit.row, pick.hit.col, pick.hit.row, pick.hit.col);
             startCellEdit(pick.hit.row, pick.hit.col, QString(), true);
@@ -2105,7 +2298,9 @@ void CanvasInteractionController::performAutofill(const CellRange& seedRange, co
         return;
     }
 
-    std::vector<std::pair<core::CellKey, std::string>> formulas;
+    // Autofill copies values and continues series. A formula is a property of
+    // the column and needs no filling (doc 01 section 5): the data rows of a
+    // formula column are left to the column's formula.
     std::vector<std::pair<core::CellKey, core::CellValue>> literals;
     std::unordered_map<std::string, std::vector<core::CellKey>> styleGroups;
 
@@ -2115,9 +2310,9 @@ void CanvasInteractionController::performAutofill(const CellRange& seedRange, co
         const bool down = filled.row2 > seed.row2;
         std::vector<core::CellValue> seedValues;
         for (int row = down ? seed.row1 : seed.row2; down ? row <= seed.row2 : row >= seed.row1; row += down ? 1 : -1) {
-            if (const core::Cell* cell = table->cell(item->grid().rowIdAt(row), item->grid().colIdAt(col));
-                cell != nullptr && !cell->isFormula() && !cell->value.isEmpty()) {
-                seedValues.push_back(cell->effectiveValue());
+            const core::CellValue& value = table->valueAt(row, col);
+            if (!value.isEmpty()) {
+                seedValues.push_back(value);
             }
         }
         const int seedCount = seed.rowCount();
@@ -2130,27 +2325,17 @@ void CanvasInteractionController::performAutofill(const CellRange& seedRange, co
             = core::extrapolateValues(seedValues, static_cast<std::size_t>(end - start + 1));
         int index = 0;
         for (int row = start; row <= end; ++row, ++index) {
-            // The cell this target takes its shape (and formula) from.
+            // The cell this target takes its shape (and value) from.
             const int sourceRow
                 = down ? seed.row1 + positiveMod(row - seed.row2 - 1, seedCount) : seed.row2 - positiveMod(seed.row1 - 1 - row, seedCount);
             const core::Cell* source = table->cell(item->grid().rowIdAt(sourceRow), item->grid().colIdAt(col));
             const core::CellKey targetKey = cellKeyOf(item, row, col);
-            if (source != nullptr && source->isFormula()) {
-                // Formulas move with shifted references; locked parts stay.
-                std::string text = source->formula;
-                if (const auto parsed = formula::FormulaIr::parse(source->formulaIr); parsed.has_value()) {
-                    const formula::FormulaIr shifted = session_.formulas().shifted(*parsed,
-                        formula::Location{table->id(), sourceRow, col}, formula::Location{table->id(), row, col});
-                    text = formula::FormulaCompiler::renderSource(session_.model(), shifted,
-                        formula::Location{table->id(), row, col});
-                }
-                formulas.emplace_back(targetKey, text);
-            } else {
+            if (!table->isComputed(row, col)) {
                 core::CellValue value;
                 if (index < static_cast<int>(series.size())) {
                     value = series.at(static_cast<std::size_t>(index));
                 } else if (source != nullptr) {
-                    value = source->effectiveValue();
+                    value = source->value;
                 }
                 literals.emplace_back(targetKey, value);
             }
@@ -2164,9 +2349,9 @@ void CanvasInteractionController::performAutofill(const CellRange& seedRange, co
         const bool right = filled.col2 > seed.col2;
         std::vector<core::CellValue> seedValues;
         for (int col = right ? seed.col1 : seed.col2; right ? col <= seed.col2 : col >= seed.col1; col += right ? 1 : -1) {
-            if (const core::Cell* cell = table->cell(item->grid().rowIdAt(row), item->grid().colIdAt(col));
-                cell != nullptr && !cell->isFormula() && !cell->value.isEmpty()) {
-                seedValues.push_back(cell->effectiveValue());
+            const core::CellValue& value = table->valueAt(row, col);
+            if (!value.isEmpty()) {
+                seedValues.push_back(value);
             }
         }
         const int seedCount = seed.colCount();
@@ -2183,21 +2368,12 @@ void CanvasInteractionController::performAutofill(const CellRange& seedRange, co
                 = right ? seed.col1 + positiveMod(col - seed.col2 - 1, seedCount) : seed.col2 - positiveMod(seed.col1 - 1 - col, seedCount);
             const core::Cell* source = table->cell(item->grid().rowIdAt(row), item->grid().colIdAt(sourceCol));
             const core::CellKey targetKey = cellKeyOf(item, row, col);
-            if (source != nullptr && source->isFormula()) {
-                std::string text = source->formula;
-                if (const auto parsed = formula::FormulaIr::parse(source->formulaIr); parsed.has_value()) {
-                    const formula::FormulaIr shifted = session_.formulas().shifted(*parsed,
-                        formula::Location{table->id(), row, sourceCol}, formula::Location{table->id(), row, col});
-                    text = formula::FormulaCompiler::renderSource(session_.model(), shifted,
-                        formula::Location{table->id(), row, col});
-                }
-                formulas.emplace_back(targetKey, text);
-            } else {
+            if (!table->isComputed(row, col)) {
                 core::CellValue value;
                 if (index < static_cast<int>(series.size())) {
                     value = series.at(static_cast<std::size_t>(index));
                 } else if (source != nullptr) {
-                    value = source->effectiveValue();
+                    value = source->value;
                 }
                 literals.emplace_back(targetKey, value);
             }
@@ -2217,9 +2393,6 @@ void CanvasInteractionController::performAutofill(const CellRange& seedRange, co
         }
     }
 
-    if (!formulas.empty()) {
-        session_.execute(std::make_unique<app::SetFormulasCommand>(std::move(formulas), /*allowInvalid=*/false));
-    }
     if (!literals.empty()) {
         session_.execute(std::make_unique<app::EditCellsCommand>(std::move(literals)));
     }

@@ -49,9 +49,11 @@ struct Theme {
     QColor autofillHandle{"#FFC93C"};
     QColor errorBadge{"#E5484D"};
     QColor errorText{"#C62828"};
-    // A cell whose formula is still being computed.
+    // A cell of a formula column whose value is still being computed.
     QColor pendingGlow{"#F5A524"};
-    QColor formulaMark{"#7C8DB5"};
+    // The fx badge in the strip cell of a formula column.
+    QColor formulaBadgeFill{"#E6EBF5"};
+    QColor formulaMark{"#5B6B94"};
     QColor smartGuide{"#FFB300"};
     QColor spacingGuide{"#26A69A"};
     QColor dropIndicator{"#2F7CF6"};

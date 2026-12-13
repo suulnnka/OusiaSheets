@@ -329,16 +329,57 @@ void DocumentModel::noteRow(EntityId tableId, EntityId rowId)
 
 void DocumentModel::noteRows(EntityId tableId, const std::vector<EntityId>& rowIds)
 {
+    noteRowsAs(tableId, rowIds, DocumentChangeEvent::RowChange::Record);
+}
+
+void DocumentModel::noteRowsInserted(EntityId tableId, const std::vector<EntityId>& rowIds)
+{
+    noteRowsAs(tableId, rowIds, DocumentChangeEvent::RowChange::Inserted);
+}
+
+void DocumentModel::noteRowsReordered(EntityId tableId, const std::vector<EntityId>& rowIds)
+{
+    noteRowsAs(tableId, rowIds, DocumentChangeEvent::RowChange::Reordered);
+}
+
+void DocumentModel::noteRowsAs(EntityId tableId, const std::vector<EntityId>& rowIds,
+    DocumentChangeEvent::RowChange change)
+{
     DocumentChangeEvent event = DocumentChangeEvent::make(DocumentChangeEvent::Kind::RowsChanged, tableId);
     event.rowIds = rowIds;
+    event.rowChange = change;
     note(event);
 }
 
 void DocumentModel::noteColumn(EntityId tableId, EntityId colId)
 {
+    noteColumnsAs(tableId, std::vector<EntityId>{colId}, DocumentChangeEvent::ColumnChange::Record);
+}
+
+void DocumentModel::noteColumnsInserted(EntityId tableId, const std::vector<EntityId>& colIds)
+{
+    noteColumnsAs(tableId, colIds, DocumentChangeEvent::ColumnChange::Inserted);
+}
+
+void DocumentModel::noteColumnsAs(EntityId tableId, const std::vector<EntityId>& colIds,
+    DocumentChangeEvent::ColumnChange change)
+{
     DocumentChangeEvent event = DocumentChangeEvent::make(DocumentChangeEvent::Kind::ColsChanged, tableId);
-    event.colIds.push_back(colId);
+    event.colIds = colIds;
+    event.colChange = change;
     note(event);
+}
+
+void DocumentModel::setColumnFormula(EntityId tableId, EntityId colId, std::string source, std::string ir)
+{
+    Table* table = tableById(tableId);
+    Table::Column* column = table != nullptr ? table->column(colId) : nullptr;
+    if (column == nullptr || (column->formulaSource == source && column->formulaIr == ir)) {
+        return;
+    }
+    column->formulaSource = std::move(source);
+    column->formulaIr = std::move(ir);
+    noteColumn(tableId, colId);
 }
 
 void DocumentModel::noteTableOptions(EntityId tableId)
@@ -637,7 +678,12 @@ std::vector<EntityId> DocumentModel::insertRows(EntityId tableId, int pos, int c
 
     const int probePos = table->rowPos(probeId);
     const bool renumbered = probePos >= 0 && table->rows[static_cast<std::size_t>(probePos)].orderKey != probeKey;
-    noteRows(tableId, renumbered ? table->rowIds() : ids);
+    // A renumbering rewrites every order key: those rows are reported on their
+    // own, so that the inserted ones stay recognisable as such.
+    if (renumbered) {
+        noteRows(tableId, table->rowIds());
+    }
+    noteRowsInserted(tableId, ids);
     return ids;
 }
 
@@ -657,14 +703,13 @@ std::vector<EntityId> DocumentModel::insertColumns(EntityId tableId, int pos, in
     }
     table->syncBounds();
 
-    DocumentChangeEvent event = DocumentChangeEvent::make(DocumentChangeEvent::Kind::ColsChanged, tableId);
+    // A renumbering rewrites every order key: those columns are reported on
+    // their own, so that the inserted ones stay recognisable as such.
     const int probePos = table->colPos(probeId);
     if (probePos >= 0 && table->cols[static_cast<std::size_t>(probePos)].orderKey != probeKey) {
-        event.colIds = table->colIds();
-    } else {
-        event.colIds = ids;
+        noteColumnsAs(tableId, table->colIds(), DocumentChangeEvent::ColumnChange::Record);
     }
-    note(event);
+    noteColumnsInserted(tableId, ids);
     return ids;
 }
 
@@ -738,7 +783,7 @@ void DocumentModel::moveRows(EntityId tableId, int fromPos, int count, int toPos
             changed.push_back(table->rows[i].id);
         }
     }
-    noteRows(tableId, changed);
+    noteRowsReordered(tableId, changed);
 }
 
 void DocumentModel::moveColumns(EntityId tableId, int fromPos, int count, int toPos)
@@ -767,7 +812,7 @@ void DocumentModel::reorderRows(EntityId tableId, const std::vector<EntityId>& r
         return;
     }
     table->reorderRows(rowIdsInOrder);
-    noteRows(tableId, table->rowIds());
+    noteRowsReordered(tableId, table->rowIds());
 }
 
 void DocumentModel::setRowHeight(EntityId tableId, int rowPos, double height)

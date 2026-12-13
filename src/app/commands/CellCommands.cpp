@@ -16,7 +16,6 @@ namespace {
 // ---- small shared helpers -------------------------------------------------------------------
 
 constexpr std::uint64_t kSaltEditCells = 0x51ED1CE110ull;
-constexpr std::uint64_t kSaltSetFormulas = 0x51F0AD2A05ull;
 constexpr std::uint64_t kSaltSetCellStyles = 0x51CE11005ull;
 
 // 64-bit id mixer for merge ids; a hash of the target is enough here.
@@ -57,7 +56,7 @@ void rememberLabel(const ICommand* command, std::string label)
 }
 
 // "B3" of a cell key, or empty when the table no longer holds the ids.
-std::string cellPositionLabel(core::DocumentModel& model, const core::CellKey& key)
+std::string cellPositionLabel(const core::DocumentModel& model, const core::CellKey& key)
 {
     const core::Table* table = model.tableById(key.tableId);
     if (table == nullptr) {
@@ -71,15 +70,13 @@ std::string cellPositionLabel(core::DocumentModel& model, const core::CellKey& k
     return std::string(core::columnLabel(colPos)) + std::to_string(rowPos + 1);
 }
 
-// "= A2 * 2" -> "A2 * 2": surrounding whitespace and one leading '='.
-std::string stripFormulaSource(std::string_view raw)
+// Whether the user may type into the cell: the data rows of a formula column
+// are computed (doc 04 section 2.1).
+bool isComputedCell(const core::Table& table, const core::CellKey& key)
 {
-    std::string source = core::trimCopy(raw);
-    if (!source.empty() && source.front() == '=') {
-        source.erase(source.begin());
-        source = core::trimCopy(source);
-    }
-    return source;
+    const int rowPos = table.rowPos(key.rowId);
+    const int colPos = table.colPos(key.colId);
+    return rowPos >= 0 && colPos >= 0 && table.isComputed(rowPos, colPos);
 }
 
 // Groups the keys per table so that one batched event per table is emitted.
@@ -103,7 +100,7 @@ void noteCellChanges(core::DocumentModel& model, const std::vector<core::CellKey
 }
 
 // The cell as it was, or nullopt when the store did not hold it yet.
-std::optional<core::Cell> capturedCell(core::Table& table, const core::CellKey& key)
+std::optional<core::Cell> capturedCell(const core::Table& table, const core::CellKey& key)
 {
     const core::Cell* existing = table.cell(key.rowId, key.colId);
     if (existing == nullptr) {
@@ -112,21 +109,14 @@ std::optional<core::Cell> capturedCell(core::Table& table, const core::CellKey& 
     return *existing;
 }
 
-// Writes a captured cell back and keeps the formula engine in step.
-void restoreCell(CommandContext& ctx, core::Table& table, const core::CellKey& key,
-    const std::optional<core::Cell>& previous)
+// Writes a captured cell back.
+void restoreCell(core::Table& table, const core::CellKey& key, const std::optional<core::Cell>& previous)
 {
     if (previous.has_value()) {
         table.cellOrCreate(key.rowId, key.colId) = *previous;
         table.pruneCell(key.rowId, key.colId);
-        if (table.cell(key.rowId, key.colId) != nullptr && previous->isFormula()) {
-            ctx.formulaEngine.registerCell(key);
-        } else {
-            ctx.formulaEngine.unregisterCell(key);
-        }
     } else {
         table.eraseCell(key.rowId, key.colId);
-        ctx.formulaEngine.unregisterCell(key);
     }
 }
 
@@ -185,8 +175,25 @@ bool EditCellsCommand::execute(CommandContext& ctx, std::string& error)
             return false;
         }
     }
-    if (cells_.size() == 1) {
-        const std::string position = cellPositionLabel(ctx.model, cells_[0].first);
+
+    // What the user typed into a formula column is not stored: its data rows
+    // show what the column's formula computes.
+    std::vector<std::pair<core::CellKey, core::CellValue>> writable;
+    bool skippedComputed = false;
+    for (const auto& [key, value] : cells_) {
+        const core::Table& table = *ctx.model.tableById(key.tableId);
+        if (isComputedCell(table, key)) {
+            skippedComputed = true;
+            continue;
+        }
+        writable.emplace_back(key, value);
+    }
+    if (writable.empty()) {
+        error = skippedComputed ? "公式列的数据行是计算结果，不能直接修改；请编辑该列的公式" : "无法编辑这些单元格";
+        return false;
+    }
+    if (writable.size() == 1) {
+        const std::string position = cellPositionLabel(ctx.model, writable.front().first);
         if (!position.empty()) {
             rememberLabel(this, "编辑单元格 " + position);
         }
@@ -194,26 +201,20 @@ bool EditCellsCommand::execute(CommandContext& ctx, std::string& error)
 
     previous_.clear();
     std::vector<core::CellKey> keys;
-    keys.reserve(cells_.size());
-    for (const auto& [key, value] : cells_) {
+    keys.reserve(writable.size());
+    for (const auto& [key, value] : writable) {
         core::Table* table = ctx.model.tableById(key.tableId);
         if (!alreadyCaptured(previous_, key)) {
             previous_.emplace_back(key, capturedCell(*table, key));
         }
         core::Cell& cell = table->cellOrCreate(key.rowId, key.colId);
         cell.value = value;
-        cell.cached = core::CellValue{};
-        cell.formula.clear();
-        cell.formulaIr.clear();
         if (cell.isBlank()) {
             table->pruneCell(key.rowId, key.colId);
         }
         if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
             keys.push_back(key);
         }
-    }
-    for (const core::CellKey& key : keys) {
-        ctx.formulaEngine.unregisterCell(key);
     }
     noteCellChanges(ctx.model, keys);
     return true;
@@ -227,7 +228,7 @@ void EditCellsCommand::undo(CommandContext& ctx)
         if (table == nullptr) {
             continue;
         }
-        restoreCell(ctx, *table, key, previous);
+        restoreCell(*table, key, previous);
         if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
             keys.push_back(key);
         }
@@ -235,125 +236,93 @@ void EditCellsCommand::undo(CommandContext& ctx)
     noteCellChanges(ctx.model, keys);
 }
 
-// ---- SetFormulasCommand ---------------------------------------------------------------------
+// ---- SetColumnFormulaCommand ----------------------------------------------------------------
 
-SetFormulasCommand::SetFormulasCommand(std::vector<std::pair<core::CellKey, std::string>> sources, bool allowInvalid)
-    : sources_(std::move(sources))
+SetColumnFormulaCommand::SetColumnFormulaCommand(core::ColumnKey column, std::string source, bool allowInvalid)
+    : column_(column)
     , allowInvalid_(allowInvalid)
 {
-}
-
-std::string SetFormulasCommand::label() const
-{
-    if (sources_.size() == 1) {
-        const std::string remembered = rememberedLabel(this);
-        return !remembered.empty() ? remembered : std::string("输入公式");
+    // The "=" that starts a formula in the editor is not part of its source.
+    source_ = core::trimCopy(source);
+    if (source_.starts_with('=')) {
+        source_ = core::trimCopy(source_.substr(1));
     }
-    return "输入公式";
 }
 
-std::uint64_t SetFormulasCommand::mergeId() const
+std::string SetColumnFormulaCommand::label() const
 {
-    if (sources_.size() != 1) {
-        return 0;
+    const std::string remembered = rememberedLabel(this);
+    if (!remembered.empty()) {
+        return remembered;
     }
-    return hashIds(kSaltSetFormulas, sources_[0].first.tableId, sources_[0].first.rowId, sources_[0].first.colId);
+    return source_.empty() ? "清除列公式" : "编辑列公式";
 }
 
-bool SetFormulasCommand::tryMerge(const ICommand& next)
+bool SetColumnFormulaCommand::execute(CommandContext& ctx, std::string& error)
 {
-    const auto* other = dynamic_cast<const SetFormulasCommand*>(&next);
-    if (other == nullptr || sources_.size() != 1 || other->sources_.size() != 1
-        || other->sources_[0].first != sources_[0].first) {
+    const core::Table* table = ctx.model.tableById(column_.tableId);
+    const core::Table::Column* column = table != nullptr ? table->column(column_.colId) : nullptr;
+    if (column == nullptr) {
+        error = "无法在不存在的列中输入公式";
         return false;
     }
-    sources_[0].second = other->sources_[0].second;
-    return true;
-}
-
-bool SetFormulasCommand::execute(CommandContext& ctx, std::string& error)
-{
-    struct Plan {
-        core::CellKey key;
-        std::string source;
-    };
-    std::vector<Plan> plans;
-    plans.reserve(sources_.size());
-    for (const auto& [key, raw] : sources_) {
-        const core::Table* table = ctx.model.tableById(key.tableId);
-        if (table == nullptr || table->rowPos(key.rowId) < 0 || table->colPos(key.colId) < 0) {
-            error = "无法在不存在的单元格中输入公式";
+    if (!allowInvalid_ && !source_.empty()) {
+        const formula::CompileResult compiled = ctx.formulaEngine.compile(
+            formula::Location{column_.tableId, table->firstBodyRow(), table->colPos(column_.colId)}, source_);
+        if (!compiled.ok) {
+            error = !compiled.error.empty() ? compiled.error : std::string("公式无法编译");
             return false;
         }
-        plans.push_back(Plan{key, stripFormulaSource(raw)});
     }
-    if (!allowInvalid_) {
-        // Validate every source before touching any cell.
-        for (const Plan& plan : plans) {
-            if (plan.source.empty()) {
-                continue;
+    rememberLabel(this, (source_.empty() ? "清除列公式 " : "编辑列公式 ") + core::columnLabel(table->colPos(column_.colId)));
+
+    // What the column showed goes: undo brings it back.
+    previousSource_ = column->formulaSource;
+    previousIr_ = column->formulaIr;
+    previousCells_.clear();
+    for (const core::Table::Row& row : table->rows) {
+        const core::CellKey key{column_.tableId, row.id, column_.colId};
+        if (isComputedCell(*table, key) || previousSource_.empty()) {
+            const std::optional<core::Cell> captured = capturedCell(*table, key);
+            if (captured.has_value() && !captured->value.isEmpty()) {
+                previousCells_.emplace_back(key, captured);
             }
-            const core::Table* table = ctx.model.tableById(plan.key.tableId);
-            const formula::Location where{plan.key.tableId, table->rowPos(plan.key.rowId), table->colPos(plan.key.colId)};
-            const formula::CompileResult compiled = ctx.formulaEngine.compile(where, plan.source);
-            if (!compiled.ok) {
-                error = !compiled.error.empty() ? compiled.error : std::string("公式无法编译");
-                return false;
-            }
-        }
-    }
-    if (plans.size() == 1) {
-        const std::string position = cellPositionLabel(ctx.model, plans[0].key);
-        if (!position.empty()) {
-            rememberLabel(this, "输入公式 " + position);
         }
     }
 
-    previous_.clear();
-    std::vector<core::CellKey> keys;
-    keys.reserve(plans.size());
-    for (const Plan& plan : plans) {
-        core::Table* table = ctx.model.tableById(plan.key.tableId);
-        if (!alreadyCaptured(previous_, plan.key)) {
-            previous_.emplace_back(plan.key, capturedCell(*table, plan.key));
-        }
-        if (plan.source.empty()) {
-            // An empty source turns the cell into an empty literal cell.
-            core::Cell& cell = table->cellOrCreate(plan.key.rowId, plan.key.colId);
-            cell.value = core::CellValue{};
-            cell.cached = core::CellValue{};
-            cell.formula.clear();
-            cell.formulaIr.clear();
-            if (cell.isBlank()) {
-                table->pruneCell(plan.key.rowId, plan.key.colId);
-            }
-            ctx.formulaEngine.unregisterCell(plan.key);
-        } else {
-            // With allowInvalid_ the engine keeps a source that does not
-            // compile: the cell shows #SYNTAX! and can be repaired in place.
-            std::string engineError;
-            (void)ctx.formulaEngine.setFormula(plan.key, plan.source, &engineError);
-        }
-        if (std::find(keys.begin(), keys.end(), plan.key) == keys.end()) {
-            keys.push_back(plan.key);
-        }
+    if (source_.empty()) {
+        ctx.formulaEngine.clearColumnFormula(column_);
+        return true;
     }
-    noteCellChanges(ctx.model, keys);
+    // Whatever the data rows held — typed or computed — the formula replaces.
+    ctx.model.noteCells(column_.tableId, ctx.model.tableById(column_.tableId)->clearColumnValues(column_.colId));
+    std::string engineError;
+    (void)ctx.formulaEngine.setColumnFormula(column_, source_, &engineError);
     return true;
 }
 
-void SetFormulasCommand::undo(CommandContext& ctx)
+void SetColumnFormulaCommand::undo(CommandContext& ctx)
 {
+    core::Table* table = ctx.model.tableById(column_.tableId);
+    if (table == nullptr || table->column(column_.colId) == nullptr) {
+        return;
+    }
+    if (previousSource_.empty()) {
+        ctx.formulaEngine.clearColumnFormula(column_);
+    } else {
+        ctx.model.setColumnFormula(column_.tableId, column_.colId, previousSource_, previousIr_);
+        ctx.model.noteCells(column_.tableId, table->clearColumnValues(column_.colId));
+        // The values put back below are the ones this formula computed.
+        ctx.formulaEngine.syncTable(*table);
+    }
     std::vector<core::CellKey> keys;
-    for (const auto& [key, previous] : previous_) {
-        core::Table* table = ctx.model.tableById(key.tableId);
-        if (table == nullptr) {
+    for (const auto& [key, previous] : previousCells_) {
+        const int rowPos = table->rowPos(key.rowId);
+        if (rowPos < 0) {
             continue;
         }
-        restoreCell(ctx, *table, key, previous);
-        if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
-            keys.push_back(key);
-        }
+        restoreCell(*table, key, previous);
+        keys.push_back(key);
     }
     noteCellChanges(ctx.model, keys);
 }

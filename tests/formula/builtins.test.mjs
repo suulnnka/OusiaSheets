@@ -134,7 +134,7 @@ function refPV(r, n, pmt, fv = 0, type = 0) {
 // ---------------------------------------------------------------------------
 
 const PUBLIC_NAMES = [
-  "ABS", "AND", "AVERAGE", "AVG", "CEIL", "CEILING", "COALESCE", "COL", "COLS", "CONCAT", "COUNT", "COUNTA",
+  "ABS", "ALL", "AND", "AVERAGE", "AVG", "CEIL", "CEILING", "COALESCE", "COL", "COLS", "CONCAT", "COUNT", "COUNTA",
   "COUNTIF", "DATE", "DATEADD", "DATEDIF", "DAY", "FV", "FLOOR", "HLOOKUP", "IF", "IFERR", "IFERROR", "IFNA",
   "IFS", "INDEX", "IRR", "ISBLANK", "ISERR", "ISERROR", "ISNA", "ISNUMBER", "ISTEXT", "LEFT", "LEN", "LOWER", "MAX",
   "MATCH", "MEDIAN", "MID", "MIN", "MOD", "MONTH", "NOT", "NOW", "NPV", "OR", "POW", "POWER", "PMT", "PV",
@@ -155,6 +155,11 @@ test("every public built-in exists as an enumerable global without collisions", 
   for (const name of added) {
     assert.ok(PUBLIC_NAMES.includes(name) || name.startsWith("__"), `unexpected new global: ${name}`);
   }
+});
+
+test("ALL() refuses everything but a whole column, which the transpiler handles", () => {
+  assertCode(() => ALL(makeView([[1], [2]])), "#VALUE!");
+  assertCode(() => ALL(1), "#VALUE!");
 });
 
 test("AVG/AVERAGE, POW/POWER and CEIL/CEILING are the same functions", () => {

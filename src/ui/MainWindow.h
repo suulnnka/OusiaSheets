@@ -61,7 +61,7 @@ public:
     // "hideRows", "hideCols", "showRows", "showCols", "toHeaderRows", "toFooterRows", "toBodyRows",
     // "sortAscending", "sortDescending", "bringToFront", "sendToBack",
     // "bringForward", "sendBackward", "lockObjects", "unlockObjects",
-    // "duplicateObjects". Null when unknown.
+    // "duplicateObjects", "editColumnFormula", "clearColumnFormula". Null when unknown.
     QAction* action(const QString& name) const;
 
     // ---- files, without asking for a path ------------------------------------------------
@@ -157,6 +157,10 @@ private:
     void showHiddenAxis(bool rows);
     void convertRowsToBand(const QString& band); // header | footer | body
     void sortByColumn(bool descending);
+    // The formula of the selected column, or of the column of the current
+    // cell: a formula is a property of the column (doc 04 section 2.1).
+    void editSelectedColumnFormula();
+    void clearSelectedColumnFormula();
     void applyStyleToSelection(const core::CellStyle& style);
     void copySelection(bool cut);
     void pasteClipboard();

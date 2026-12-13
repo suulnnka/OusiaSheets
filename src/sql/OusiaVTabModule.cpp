@@ -84,7 +84,7 @@ void resultCellValue(sqlite3_context* ctx, const core::CellValue& value, const c
 {
     switch (value.type()) {
     case core::CellValueType::Empty:
-    case core::CellValueType::Formula: sqlite3_result_null(ctx); break;
+    case core::CellValueType::Computed: sqlite3_result_null(ctx); break;
 
     case core::CellValueType::Number: {
         const double number = value.number();

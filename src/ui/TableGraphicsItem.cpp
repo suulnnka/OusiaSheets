@@ -555,6 +555,27 @@ QRectF TableGraphicsItem::columnAxisRect() const
         chrome_.axisHeight};
 }
 
+QRectF TableGraphicsItem::columnStripRect(int col) const
+{
+    const QRectF axis = columnAxisRect();
+    if (!active_ || col < 0 || col >= grid_.colCount() || !isColumnVisible(col)) {
+        return {};
+    }
+    return {columnLeft(col), axis.top(), columnWidth(col), axis.height()};
+}
+
+QRectF TableGraphicsItem::formulaBadgeRect(int col) const
+{
+    const QRectF strip = columnStripRect(col);
+    if (strip.isEmpty() || !grid_.isFormulaColumn(col)) {
+        return {};
+    }
+    // Clear of the right boundary, which is the divider's to hit.
+    const double right = strip.right() - std::max(5.0, chrome_.dividerTolerance);
+    return {right - chrome_.formulaBadgeWidth, strip.center().y() - chrome_.formulaBadgeHeight / 2.0,
+        chrome_.formulaBadgeWidth, chrome_.formulaBadgeHeight};
+}
+
 QRectF TableGraphicsItem::rowAxisRect() const
 {
     if (!active_) {
@@ -806,8 +827,13 @@ TableGraphicsItem::Hit TableGraphicsItem::hitTest(const QPointF& local, const QR
                     return hit;
                 }
             }
-            hit.zone = Zone::ColumnAxis;
             hit.col = local.x() >= 0.0 ? columnAt(local.x()) : -1;
+            // The fx badge of a formula column opens its formula.
+            if (hit.col >= 0 && formulaBadgeRect(hit.col).contains(local)) {
+                hit.zone = Zone::FormulaBadge;
+                return hit;
+            }
+            hit.zone = Zone::ColumnAxis;
             return hit;
         }
         if (rowAxisRect().contains(local)) {
@@ -940,6 +966,9 @@ private:
         return std::any_of(item_.pending_.begin(), item_.pending_.end(),
             [r, c](const CellRange& range) { return range.contains(r, c); });
     }
+    // Whether a data row of the formula column *c* shows an error: the fx
+    // badge then carries a red dot (doc 01 section 4).
+    bool columnShowsError(int c) const;
 
     // -- model lookups -----------------------------------------------------------
     core::CellFormat cellFormat(int r, int c) const;
@@ -949,7 +978,6 @@ private:
     QColor textColorOf(const core::CellStyle& style, const core::CellValue& value, bool headerBand) const;
     Qt::Alignment alignmentOf(const core::CellStyle& style, const core::CellValue& value,
         const core::CellFormat& format) const;
-    bool isFormulaCell(int r, int c) const;
 
     // -- painting passes ----------------------------------------------------------
     void paintCard();
@@ -971,6 +999,9 @@ private:
     void paintQueryError();
     void drawShadowLine(const QLineF& line);
     void drawStripCell(const QRectF& rect, const QString& label);
+    // The letter of column *c* in its strip cell, clear of the fx badge, and
+    // the badge itself when the column has a formula.
+    void drawColumnStripCell(int c);
 
     QPainter& p_;
     const TableGraphicsItem& item_;
@@ -1103,8 +1134,7 @@ void TableGraphicsItem::CellPainter::paintChrome()
         if (!item_.isColumnVisible(c)) {
             continue;
         }
-        drawStripCell(QRectF(colLeft(c), colAxis.top(), colWidth(c), colAxis.height()),
-            QString::fromStdString(core::columnLabel(c)));
+        drawColumnStripCell(c);
     }
     for (int r = std::max(rFirst_, 0); r <= rLast_; ++r) {
         if (!item_.isRowVisible(r)) {
@@ -1152,6 +1182,67 @@ void TableGraphicsItem::CellPainter::drawStripCell(const QRectF& rect, const QSt
         return;
     }
     p_.drawText(rect, Qt::AlignCenter, label);
+}
+
+// The letter of a column in its strip cell, and — a formula column — the fx
+// badge at its right, with a red dot when a data row of the column shows an
+// error (doc 01 section 4).
+void TableGraphicsItem::CellPainter::drawColumnStripCell(int c)
+{
+    const Theme& t = appTheme();
+    const QRectF strip = item_.columnStripRect(c);
+    if (strip.isEmpty()) {
+        return;
+    }
+    const QRectF badge = item_.formulaBadgeRect(c);
+    if (badge.isEmpty()) {
+        drawStripCell(strip, QString::fromStdString(core::columnLabel(c)));
+        return;
+    }
+
+    // The letter moves into what is left of the strip cell.
+    const double letterRight = badge.left() - std::min(4.0, badge.left() - strip.left());
+    if (letterRight - strip.left() >= 8.0) {
+        p_.drawText(QRectF(strip.left(), strip.top(), letterRight - strip.left(), strip.height()), Qt::AlignCenter,
+            QString::fromStdString(core::columnLabel(c)));
+    }
+
+    const QColor letterColor = t.chromeText;
+    p_.setRenderHint(QPainter::Antialiasing, true);
+    QPainterPath path;
+    path.addRoundedRect(badge, 4.0, 4.0);
+    p_.fillPath(path, t.formulaBadgeFill);
+    QFont font = t.sans(9.5, QFont::Bold);
+    font.setItalic(true);
+    p_.setFont(font);
+    p_.setPen(t.formulaMark);
+    // Right of centre: the red dot, when there is one, takes the corner.
+    const double dotSpace = columnShowsError(c) ? 5.0 : 0.0;
+    p_.drawText(badge.adjusted(-dotSpace, 0.0, -dotSpace, 0.5), Qt::AlignCenter, QStringLiteral("fx"));
+    if (dotSpace > 0.0) {
+        p_.setPen(Qt::NoPen);
+        p_.setBrush(t.errorBadge);
+        p_.drawEllipse(QPointF(badge.right() - 3.5, badge.top() + 3.5), 2.6, 2.6);
+        p_.setBrush(Qt::NoBrush);
+    }
+    p_.setRenderHint(QPainter::Antialiasing, false);
+    p_.setPen(letterColor);
+}
+
+bool TableGraphicsItem::CellPainter::columnShowsError(int c) const
+{
+    if (table_ == nullptr) {
+        return false;
+    }
+    const core::EntityId colId = table_->colIdAt(c);
+    for (std::size_t r = static_cast<std::size_t>(table_->firstBodyRow());
+         r < table_->rows.size() - static_cast<std::size_t>(table_->footerRows()); ++r) {
+        const auto cell = table_->rows[r].cells.find(colId);
+        if (cell != table_->rows[r].cells.end() && cell->second.value.isError()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // -- pass 2: band backgrounds -----------------------------------------------------
@@ -1459,19 +1550,8 @@ void TableGraphicsItem::CellPainter::paintMarks(int r, int c, const QRectF& rect
         p_.drawPolygon(triangle);
         p_.setBrush(Qt::NoBrush);
     }
-    if (isFormulaCell(r, c)) {
-        // A small mark on formula cells, top-left corner.
-        QPolygonF mark;
-        mark.append(QPointF(rect.left() + 1.0, rect.top() + 1.0));
-        mark.append(QPointF(rect.left() + 7.0, rect.top() + 1.0));
-        mark.append(QPointF(rect.left() + 1.0, rect.top() + 7.0));
-        p_.setPen(Qt::NoPen);
-        p_.setBrush(appTheme().formulaMark);
-        p_.drawPolygon(mark);
-        p_.setBrush(Qt::NoBrush);
-    }
     if (isPending(r, c)) {
-        // A small amber dot on cells whose formula is still computing.
+        // A small amber dot on cells of formula columns still computing.
         p_.setPen(Qt::NoPen);
         p_.setBrush(appTheme().pendingGlow);
         p_.drawEllipse(QPointF(rect.right() - 4.0, rect.bottom() - 4.0), 2.5, 2.5);
@@ -1645,7 +1725,7 @@ void TableGraphicsItem::CellPainter::paintOverlays()
                     const QRectF strip(colLeft(c), item_.columnAxisRect().top(), colWidth(c),
                         item_.columnAxisRect().height());
                     p_.fillRect(strip, appTheme().chromeSelectedFill);
-                    drawStripCell(strip, QString::fromStdString(core::columnLabel(c)));
+                    drawColumnStripCell(c);
                 }
             }
         }
@@ -1907,15 +1987,6 @@ Qt::Alignment TableGraphicsItem::CellPainter::alignmentOf(const core::CellStyle&
     case core::VAlign::Middle: vertical = Qt::AlignVCenter; break;
     }
     return horizontal | vertical;
-}
-
-bool TableGraphicsItem::CellPainter::isFormulaCell(int r, int c) const
-{
-    if (table_ == nullptr) {
-        return false; // query table cells are never formulas
-    }
-    const core::Cell* cell = table_->cell(table_->rowIdAt(r), table_->colIdAt(c));
-    return cell != nullptr && cell->isFormula();
 }
 
 } // namespace ousia::ui

@@ -5,8 +5,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -76,8 +78,15 @@ public:
     // ones. A broken module is reported and skipped; the others stay usable.
     ScriptLoadResult loadCustomFunctions(const std::vector<core::CustomFunction>& modules);
 
-    // Evaluates a compiled formula for the cell at *where*.
+    // Evaluates the compiled formula of a column for the data row at *where*.
+    // A column's formula is compiled once and its function kept, however many
+    // rows it is computed for.
     EvalOutcome evaluate(const FormulaIr& ir, const Location& where);
+
+    // The #SYNTAX! a formula's JavaScript would raise, before anything is
+    // stored: empty when it parses. Compiles the same wrapper evaluate() runs,
+    // without running it.
+    core::CellValue syntaxErrorOf(const FormulaIr& ir);
 
     // Evaluates a free expression with the built-in and custom functions
     // available (the script library's quick test). Cell references are not
@@ -86,6 +95,10 @@ public:
 
     // Globals of the built-in library, for completion and conflict checks.
     static const std::vector<std::string>& builtinNames();
+    // Every name the sandbox defines before the user's modules are loaded:
+    // the JavaScript globals and the built-ins. A column title that collides
+    // with one has to be bracketed in a formula.
+    static const std::vector<std::string>& globalNames();
 
     RuntimeSettings& settings() { return settings_; }
     // Memory and stack limits while the runtime lives; timeoutMs is read live.

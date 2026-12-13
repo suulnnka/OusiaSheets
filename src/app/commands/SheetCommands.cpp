@@ -1,10 +1,10 @@
 #include "app/commands/Commands.h"
+#include "app/commands/ObjectCopy.h"
 
 #include "core/model/CanvasObject.h"
 #include "core/model/Document.h"
 #include "core/model/Sheet.h"
 #include "core/model/Table.h"
-#include "formula/FormulaEngine.h"
 
 #include <algorithm>
 #include <memory>
@@ -39,28 +39,6 @@ void renumberSheetOrderKeys(CommandContext& ctx)
         }
     }
     ctx.model.note(core::DocumentChangeEvent::make(core::DocumentChangeEvent::Kind::SheetsReordered));
-}
-
-// Registers / unregisters the formula cells of every table on a sheet.
-void setSheetFormulasRegistered(CommandContext& ctx, const core::Sheet& sheet, bool registered)
-{
-    for (const auto& object : sheet.objects) {
-        const auto* table = dynamic_cast<const core::Table*>(object.get());
-        if (table == nullptr) {
-            continue;
-        }
-        for (const auto& row : table->rows) {
-            for (const auto& [colId, cell] : row.cells) {
-                (void)colId;
-                const core::CellKey key{table->id(), row.id, colId};
-                if (cell.isFormula() && registered) {
-                    ctx.formulaEngine.registerCell(key);
-                } else if (cell.isFormula()) {
-                    ctx.formulaEngine.unregisterCell(key);
-                }
-            }
-        }
-    }
 }
 
 int sheetIndex(const core::DocumentModel& model, core::EntityId sheetId)
@@ -159,7 +137,6 @@ bool RemoveSheetCommand::execute(CommandContext& ctx, std::string& error)
     for (const auto& object : sheet->objects) {
         objects_.push_back(object->clone());
     }
-    setSheetFormulasRegistered(ctx, *sheet, false);
     ctx.model.removeSheet(sheetId_);
     return true;
 }
@@ -184,9 +161,6 @@ void RemoveSheetCommand::undo(CommandContext& ctx)
     }
     for (const auto& blueprint : objects_) {
         addCopyWithZOrder(ctx, *blueprint);
-    }
-    if (const core::Sheet* sheet = ctx.model.sheetById(sheetId_); sheet != nullptr) {
-        setSheetFormulasRegistered(ctx, *sheet, true);
     }
 }
 
@@ -226,16 +200,13 @@ bool DuplicateSheetCommand::execute(CommandContext& ctx, std::string& error)
             (void)ids.copyOf(object->id());
         }
         for (const auto& object : source->objects) {
-            ObjectCopy copy = copyObject(ctx.model, *object, copyId_, ids);
-            objects_.push_back(std::move(copy.object));
-            formulas_.push_back(std::move(copy.formulas));
+            objects_.push_back(copyObject(ctx.model, *object, copyId_, ids).object);
         }
     } else {
         placeSheetCopy(ctx, copyId_, name_, sheetId_, bgColor, showGrid);
     }
-    for (std::size_t i = 0; i < objects_.size(); ++i) {
-        addCopyWithZOrder(ctx, *objects_[i]);
-        storeFormulas(ctx, formulas_[i]);
+    for (const auto& blueprint : objects_) {
+        addCopyWithZOrder(ctx, *blueprint);
     }
     return true;
 }
@@ -246,7 +217,6 @@ void DuplicateSheetCommand::undo(CommandContext& ctx)
     if (sheet == nullptr) {
         return;
     }
-    setSheetFormulasRegistered(ctx, *sheet, false);
     ctx.model.removeSheet(copyId_);
 }
 

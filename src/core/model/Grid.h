@@ -39,6 +39,8 @@ public:
     virtual int footerRows() const = 0;
     virtual bool isRowHidden(int rowPos) const = 0;
     virtual bool isColHidden(int colPos) const = 0;
+    // True for a column whose data rows are computed from a column formula.
+    virtual bool isFormulaColumn(int /*colPos*/) const { return false; }
 
     virtual bool hasCell(int rowPos, int colPos) const = 0;
     // Effective value; a shared empty value for untouched or out-of-range cells.
@@ -51,6 +53,10 @@ public:
     // First / one-past-last body row (the rows between header and footer).
     int firstBodyRow() const { return headerRows(); }
     int bodyRowCount() const { return rowCount() - headerRows() - footerRows(); }
+    bool isBodyRow(int rowPos) const { return rowPos >= firstBodyRow() && rowPos < firstBodyRow() + bodyRowCount(); }
+    // A cell whose value the formula engine computes: a body row of a formula
+    // column. Such cells are read-only for the user (doc 04 section 2.1).
+    bool isComputed(int rowPos, int colPos) const { return isBodyRow(rowPos) && isFormulaColumn(colPos); }
 };
 
 } // namespace ousia::core

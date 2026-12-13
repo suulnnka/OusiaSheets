@@ -255,7 +255,7 @@ std::vector<std::string> inferColumnTypes(const core::Grid& grid, const std::vec
         for (int row = begin; row < end && !anyText; ++row) {
             switch (grid.valueAt(row, column.colPos).type()) {
             case core::CellValueType::Empty:
-            case core::CellValueType::Formula:
+            case core::CellValueType::Computed:
             case core::CellValueType::Error: break;
             case core::CellValueType::Boolean: anyInteger = true; break;
             case core::CellValueType::Number: {

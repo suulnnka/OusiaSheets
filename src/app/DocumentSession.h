@@ -144,6 +144,9 @@ private:
     core::Status persistAndAnnounce(std::vector<core::DocumentChangeEvent>& events);
     void announce(std::vector<core::DocumentChangeEvent>& events);
     void finishDocumentLoad();
+    // Tells, once, that the file opened was of the old format and its
+    // single-cell formulas became values.
+    void reportConvertedFormulas();
     void onSliceTimer();
 
     core::DocumentModel model_;

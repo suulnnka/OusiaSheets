@@ -215,7 +215,7 @@ std::string ValueFormatter::text(const CellValue& value, const CellFormat& forma
 {
     switch (value.type()) {
     case CellValueType::Empty:
-    case CellValueType::Formula: return {};
+    case CellValueType::Computed: return {};
     case CellValueType::Error: return std::string(errorLabel(value.errorCode()));
     case CellValueType::String:
     case CellValueType::Json: return value.text();

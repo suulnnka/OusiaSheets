@@ -4,7 +4,7 @@
 #include "core/model/Document.h"
 #include "core/model/Sheet.h"
 #include "core/model/Table.h"
-#include "formula/FormulaEngine.h"
+#include "formula/transpiler/FormulaCompiler.h"
 
 #include <algorithm>
 #include <optional>
@@ -70,28 +70,10 @@ std::string remapRules(const std::string& json, const CopyIds& ids)
     return parsed.has_value() ? remapIds(*parsed, ids).dump() : json;
 }
 
-// Points every reference of the formula at the copies of what it read. Row
-// and column ids belong to one grid, so they only follow when the grid does:
-// a reference to a table that was not copied stays as it was.
-void translate(formula::FormulaIr& ir, const CopyIds& ids)
-{
-    for (formula::RefSlot& ref : ir.refs) {
-        const core::EntityId table = ids.mapped(ref.tableId);
-        if (table == ref.tableId) {
-            continue;
-        }
-        ref.tableId = table;
-        ref.startRowId = ids.mapped(ref.startRowId);
-        ref.startColId = ids.mapped(ref.startColId);
-        ref.endRowId = ids.mapped(ref.endRowId);
-        ref.endColId = ids.mapped(ref.endColId);
-    }
-}
-
 // A table is built row by row and column by column rather than cloned: the
 // rows' id -> order-key index is private, and the copy's rows are new.
 std::unique_ptr<core::Table> copyTable(const core::Table& origin, core::EntityId id, core::EntityId sheetId,
-    const std::string& name, CopyIds& ids, std::vector<CopiedFormula>& formulas)
+    const std::string& name, CopyIds& ids)
 {
     auto table = std::make_unique<core::Table>(id, sheetId, name);
     table->setBounds(origin.bounds());
@@ -105,6 +87,10 @@ std::unique_ptr<core::Table> copyTable(const core::Table& origin, core::EntityId
         core::Table::Column& copy = table->appendColumn(ids.copyOf(column.id), column.orderKey, column.width);
         copy.hidden = column.hidden;
         copy.styleId = column.styleId;
+        // The formula comes along; its references are translated once the
+        // rows are bound too (below). The source text is rendered again once
+        // the table is on its sheet, with the copies' names.
+        copy.formulaSource = column.formulaSource;
     }
     for (const core::Table::Row& row : origin.rows) {
         core::Table::Row& copy = table->appendRow(ids.copyOf(row.id), row.orderKey, row.height);
@@ -112,31 +98,18 @@ std::unique_ptr<core::Table> copyTable(const core::Table& origin, core::EntityId
         copy.filteredOut = row.filteredOut;
         copy.styleId = row.styleId;
         for (const auto& [colId, cell] : row.cells) {
-            const core::EntityId col = ids.mapped(colId);
-            if (!cell.isFormula()) {
-                copy.cells.emplace(col, cell);
-                continue;
+            copy.cells.emplace(ids.mapped(colId), cell);
+        }
+    }
+    // What a formula reads follows the ids bound so far — the copy's own
+    // rows and columns included — so that the copy reads the copies.
+    for (std::size_t index = 0; index < origin.cols.size(); ++index) {
+        const core::Table::Column& column = origin.cols[index];
+        if (column.isFormula()) {
+            if (auto ir = formula::FormulaIr::parse(column.formulaIr); ir.has_value()) {
+                table->cols[index].formulaIr = formula::FormulaCompiler::translated(*ir,
+                    [&ids](core::EntityId from) { return ids.mapped(from); }).serialize();
             }
-            // The formula comes back through the engine once the table is on
-            // its sheet; what the cell carries besides its content stays.
-            core::Cell rest = cell;
-            rest.value = core::CellValue{};
-            rest.cached = core::CellValue{};
-            rest.formula.clear();
-            rest.formulaIr.clear();
-            if (!rest.isBlank()) {
-                copy.cells.emplace(col, std::move(rest));
-            }
-            CopiedFormula formula;
-            formula.key = core::CellKey{table->id(), copy.id, col};
-            formula.source = cell.formula;
-            if (!cell.formulaIr.empty()) {
-                if (auto ir = formula::FormulaIr::parse(cell.formulaIr); ir.has_value()) {
-                    translate(*ir, ids);
-                    formula.ir = std::move(*ir);
-                }
-            }
-            formulas.push_back(std::move(formula));
         }
     }
     for (const core::MergedRange& range : origin.mergedRanges) {
@@ -160,7 +133,7 @@ ObjectCopy copyObject(const core::DocumentModel& model, const core::CanvasObject
     const std::string name = model.uniqueObjectName(sheetId, source.name());
 
     if (const auto* origin = dynamic_cast<const core::Table*>(&source)) {
-        copy.object = copyTable(*origin, id, sheetId, name, ids, copy.formulas);
+        copy.object = copyTable(*origin, id, sheetId, name, ids);
         return copy;
     }
     copy.object = source.clone();
@@ -184,44 +157,6 @@ ObjectCopy copyObject(const core::DocumentModel& model, const core::CanvasObject
         }
     }
     return copy;
-}
-
-void storeFormulas(CommandContext& ctx, const std::vector<CopiedFormula>& formulas)
-{
-    std::vector<core::CellKey> keys;
-    for (const CopiedFormula& formula : formulas) {
-        const core::Table* table = ctx.model.tableById(formula.key.tableId);
-        const int row = table != nullptr ? table->rowPos(formula.key.rowId) : -1;
-        const int col = table != nullptr ? table->colPos(formula.key.colId) : -1;
-        if (row < 0 || col < 0) {
-            continue;
-        }
-        // The source is written the way it reads in the copy: the names are
-        // the copies' and the ids the new ones.
-        std::string source = formula.source;
-        if (formula.ir.has_value()) {
-            source = ctx.formulaEngine.renderSource(formula::Location{formula.key.tableId, row, col}, *formula.ir);
-        }
-        std::string error;
-        (void)ctx.formulaEngine.setFormula(formula.key, source, &error);
-        keys.push_back(formula.key);
-    }
-    // One event per table, like the cell commands.
-    std::vector<core::EntityId> tables;
-    for (const core::CellKey& key : keys) {
-        if (std::find(tables.begin(), tables.end(), key.tableId) == tables.end()) {
-            tables.push_back(key.tableId);
-        }
-    }
-    for (const core::EntityId tableId : tables) {
-        std::vector<core::CellKey> grouped;
-        for (const core::CellKey& key : keys) {
-            if (key.tableId == tableId) {
-                grouped.push_back(key);
-            }
-        }
-        ctx.model.noteCells(tableId, grouped);
-    }
 }
 
 } // namespace ousia::app

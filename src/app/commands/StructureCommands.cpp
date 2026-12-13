@@ -36,7 +36,8 @@ void noteColumns(core::DocumentModel& model, core::EntityId tableId, const std::
 
 // Re-creates rows under their former ids, unrecorded, the way the model's own
 // insertRows would (gap-buffer order keys, default height), and reports the
-// change the same way (every row when the insertion renumbered the table).
+// change the same way: the rows as inserted, and every row when the insertion
+// renumbered the table.
 void insertRowsWithIds(CommandContext& ctx, core::EntityId tableId, int pos, const std::vector<core::EntityId>& ids)
 {
     core::Table* table = ctx.model.tableById(tableId);
@@ -54,7 +55,10 @@ void insertRowsWithIds(CommandContext& ctx, core::EntityId tableId, int pos, con
     table->syncBounds();
     const int probePos = probeId != core::kInvalidId ? table->rowPos(probeId) : -1;
     const bool renumbered = probePos >= 0 && table->rows[static_cast<std::size_t>(probePos)].orderKey != probeKey;
-    ctx.model.noteRows(tableId, renumbered ? table->rowIds() : ids);
+    if (renumbered) {
+        ctx.model.noteRows(tableId, table->rowIds());
+    }
+    ctx.model.noteRowsInserted(tableId, ids);
 }
 
 void insertColumnsWithIds(CommandContext& ctx, core::EntityId tableId, int pos, const std::vector<core::EntityId>& ids)
@@ -72,7 +76,10 @@ void insertColumnsWithIds(CommandContext& ctx, core::EntityId tableId, int pos, 
     table->syncBounds();
     const int probePos = probeId != core::kInvalidId ? table->colPos(probeId) : -1;
     const bool renumbered = probePos >= 0 && table->cols[static_cast<std::size_t>(probePos)].orderKey != probeKey;
-    noteColumns(ctx.model, tableId, renumbered ? table->colIds() : ids);
+    if (renumbered) {
+        noteColumns(ctx.model, tableId, table->colIds());
+    }
+    ctx.model.noteColumnsInserted(tableId, ids);
 }
 
 // Merged ranges that touch [pos, pos + count) on one axis.
@@ -110,22 +117,6 @@ void restoreMergedRanges(CommandContext& ctx, core::EntityId tableId, const std:
         }
     }
     ctx.model.note(core::DocumentChangeEvent::make(core::DocumentChangeEvent::Kind::MergedRangesChanged, tableId));
-}
-
-void registerRestoredFormulas(CommandContext& ctx, core::EntityId tableId)
-{
-    core::Table* table = ctx.model.tableById(tableId);
-    if (table == nullptr) {
-        return;
-    }
-    for (const auto& row : table->rows) {
-        for (const auto& [colId, cell] : row.cells) {
-            (void)colId;
-            if (cell.isFormula()) {
-                ctx.formulaEngine.registerCell(core::CellKey{tableId, row.id, colId});
-            }
-        }
-    }
 }
 
 } // namespace
@@ -268,14 +259,6 @@ bool RemoveRowsCommand::execute(CommandContext& ctx, std::string& error)
         removed_.push_back(RemovedRow{table->rows[static_cast<std::size_t>(pos + i)]});
     }
     merged_ = capturedRangesTouching(*table, true, pos, count);
-    for (const RemovedRow& entry : removed_) {
-        for (const auto& [colId, cell] : entry.row.cells) {
-            (void)colId;
-            if (cell.isFormula()) {
-                ctx.formulaEngine.unregisterCell(core::CellKey{tableId_, entry.row.id, colId});
-            }
-        }
-    }
     ctx.model.removeRows(tableId_, pos, count);
     return true;
 }
@@ -304,6 +287,8 @@ void RemoveRowsCommand::undo(CommandContext& ctx)
     table->renumberRows();
     table->syncBounds();
     ctx.model.noteRows(tableId_, table->rowIds());
+    // The rows are back where they were: their neighbours read them again.
+    ctx.model.noteRowsInserted(tableId_, ids);
 
     std::vector<core::CellKey> cellKeys;
     for (const RemovedRow& entry : removed_) {
@@ -313,7 +298,6 @@ void RemoveRowsCommand::undo(CommandContext& ctx)
         }
     }
     ctx.model.noteCells(tableId_, cellKeys);
-    registerRestoredFormulas(ctx, tableId_);
     restoreMergedRanges(ctx, tableId_, merged_);
 }
 
@@ -364,12 +348,6 @@ bool RemoveColumnsCommand::execute(CommandContext& ctx, std::string& error)
         }
     }
     merged_ = capturedRangesTouching(*table, false, pos, count);
-    for (const auto& [key, cell] : cells_) {
-        (void)key;
-        if (cell.isFormula()) {
-            ctx.formulaEngine.unregisterCell(key);
-        }
-    }
     ctx.model.removeColumns(tableId_, pos, count);
     return true;
 }
@@ -404,10 +382,10 @@ void RemoveColumnsCommand::undo(CommandContext& ctx)
         }
         table->rows[static_cast<std::size_t>(pos)].cells[key.colId] = cell;
         cellKeys.push_back(key);
-        if (cell.isFormula()) {
-            ctx.formulaEngine.registerCell(key);
-        }
     }
+    ctx.model.noteCells(tableId_, cellKeys);
+    // A column that came back with its formula is subscribed again.
+    ctx.formulaEngine.syncTable(*table);
     ctx.model.noteCells(tableId_, cellKeys);
     restoreMergedRanges(ctx, tableId_, merged_);
 }

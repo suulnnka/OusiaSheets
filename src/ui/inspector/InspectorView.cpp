@@ -218,6 +218,7 @@ struct InspectorState {
     QWidget* emptyPage = nullptr;
 
     QWidget* tablePage = nullptr;
+    QWidget* columnPage = nullptr;
     QWidget* cellPage = nullptr;
     QWidget* textPage = nullptr;
     QWidget* arrangePage = nullptr;
@@ -241,6 +242,12 @@ struct InspectorState {
     SwitchButton* gridHSwitch = nullptr;
     SwitchButton* gridVSwitch = nullptr;
     std::vector<StyleThumbButton*> styleThumbs;
+
+    // 列: the formula of the selected column
+    QLabel* columnFormulaLabel = nullptr;
+    QPlainTextEdit* columnFormulaText = nullptr;
+    QPushButton* columnFormulaEditButton = nullptr;
+    QPushButton* columnFormulaClearButton = nullptr;
 
     // 单元格
     QComboBox* formatKindCombo = nullptr;
@@ -432,6 +439,8 @@ static core::FormatOptions collectFormatOptions(InspectorView* view);
 static void loadFormatOptionDefaults(InspectorView* view);
 static void updateFormatOptionRows(InspectorView* view, core::FormatKind kind);
 static void buildCellPage(InspectorView* view);
+static void refreshColumnPage(InspectorView* view);
+static void buildColumnPage(InspectorView* view);
 static void refreshTablePage(InspectorView* view);
 static void applyTableStyle(InspectorView* view, int presetIndex);
 static void applyTableOptions(InspectorView* view);
@@ -544,6 +553,7 @@ static void buildFormatTab(InspectorView* view)
     layout->addWidget(s.formatStack, 1);
 
     buildTablePage(view);
+    buildColumnPage(view);
     buildCellPage(view);
     buildTextPage(view);
     buildArrangePage(view);
@@ -616,7 +626,8 @@ static void rebuildFormatPages(InspectorView* view)
     std::vector<std::pair<QString, QWidget*>> pages;
 
     if (s.selection.isCellSelection()) {
-        pages = {{"表格", s.tablePage}, {"单元格", s.cellPage}, {"文本", s.textPage}, {"排列", s.arrangePage}};
+        pages = {{"表格", s.tablePage}, {"列", s.columnPage}, {"单元格", s.cellPage}, {"文本", s.textPage},
+            {"排列", s.arrangePage}};
     } else if (selectedObjectOfType<core::QueryTable>(model, s.selection) != nullptr) {
         pages = {{"查询", s.querySqlPage}, {"单元格", s.queryCellPage}, {"排列", s.arrangePage}};
     } else if (selectedObjectOfType<core::Chart>(model, s.selection) != nullptr) {
@@ -830,6 +841,114 @@ static void refreshTablePage(InspectorView* view)
     } else {
         s.tableNameEdit->clear();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// page: 列 (the formula of the selected column; a formula is a property of the column, doc 04 section 2.1)
+// ---------------------------------------------------------------------------------------------
+
+// The one selected column of the selected table, or -1 (several columns, or none).
+static int selectedColumn(const core::DocumentModel& model, const SelectionState& selection)
+{
+    const core::Table* table = selectedTable(model, selection);
+    if (table == nullptr || !selection.cells.has_value() || selection.cells->colCount() != 1) {
+        return -1;
+    }
+    const int col = selection.cells->normalized().col1;
+    return col >= 0 && col < table->colCount() ? col : -1;
+}
+
+static void buildColumnPage(InspectorView* view)
+{
+    InspectorState& s = st(view);
+    auto* content = new QWidget(view);
+    auto* layout = new QVBoxLayout(content);
+    layout->setContentsMargins(2, 2, 2, 8);
+    layout->setSpacing(6);
+
+    layout->addWidget(sectionHeading("列公式", content));
+    s.columnFormulaLabel = new QLabel(content);
+    s.columnFormulaLabel->setObjectName("columnFormulaLabel");
+    layout->addWidget(s.columnFormulaLabel);
+    s.columnFormulaText = new QPlainTextEdit(content);
+    s.columnFormulaText->setObjectName("columnFormulaText");
+    s.columnFormulaText->setReadOnly(true);
+    s.columnFormulaText->setFont(theme().monospace(theme().chromeFontSize));
+    s.columnFormulaText->setFixedHeight(74);
+    layout->addWidget(s.columnFormulaText);
+    auto* hint = new QLabel(QString::fromUtf8("列公式属于整列：对它的每个数据行各计算一次，数据行里不能再手动填值。"), content);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto* buttons = new QHBoxLayout;
+    s.columnFormulaEditButton = new QPushButton(QString::fromUtf8("编辑列公式…"), content);
+    s.columnFormulaEditButton->setObjectName("columnFormulaEditButton");
+    buttons->addWidget(s.columnFormulaEditButton);
+    s.columnFormulaClearButton = new QPushButton(QString::fromUtf8("清除列公式"), content);
+    s.columnFormulaClearButton->setObjectName("columnFormulaClearButton");
+    buttons->addWidget(s.columnFormulaClearButton);
+    layout->addLayout(buttons);
+    layout->addStretch(1);
+
+    s.columnPage = makeScroller(content);
+
+    // The formula is edited in the floating editor of the canvas.
+    QObject::connect(s.columnFormulaEditButton, &QPushButton::clicked, view, [view] {
+        InspectorState& state = st(view);
+        const core::Table* table = selectedTable(ses(view).model(), state.selection);
+        const int col = selectedColumn(ses(view).model(), state.selection);
+        if (table != nullptr && col >= 0) {
+            emit view->columnFormulaRequested(table->id(), col);
+        }
+    });
+    // A column without a formula is a data column again.
+    QObject::connect(s.columnFormulaClearButton, &QPushButton::clicked, view, [view] {
+        InspectorState& state = st(view);
+        if (state.loading || state.executing) {
+            return;
+        }
+        const core::Table* table = selectedTable(ses(view).model(), state.selection);
+        const int col = selectedColumn(ses(view).model(), state.selection);
+        if (table == nullptr || col < 0) {
+            return;
+        }
+        const core::Table::Column& column = table->cols[static_cast<std::size_t>(col)];
+        if (column.isFormula()) {
+            applyCommand(view, std::make_unique<app::SetColumnFormulaCommand>(core::ColumnKey{table->id(), column.id},
+                std::string()));
+        }
+    });
+}
+
+static void refreshColumnPage(InspectorView* view)
+{
+    InspectorState& s = st(view);
+    const core::DocumentModel& model = ses(view).model();
+    const core::Table* table = selectedTable(model, s.selection);
+    const int col = selectedColumn(model, s.selection);
+    const bool one = table != nullptr && col >= 0;
+    s.columnPage->setEnabled(one);
+    s.columnFormulaEditButton->setEnabled(one);
+    s.columnFormulaClearButton->setEnabled(false);
+    if (!one) {
+        s.columnFormulaLabel->setText(table != nullptr ? QString::fromUtf8("选择了多列：只选择一列可以设置它的列公式")
+                                                       : QString());
+        s.columnFormulaText->clear();
+        return;
+    }
+    const core::Table::Column& column = table->cols[static_cast<std::size_t>(col)];
+    QString label = QString::fromUtf8("列 %1").arg(QString::fromStdString(core::columnLabel(col)));
+    const std::string title = table->columnTitle(col);
+    if (!title.empty()) {
+        label += QString::fromUtf8("（") + QString::fromStdString(title) + QString::fromUtf8("）");
+    }
+    s.columnFormulaLabel->setText(label);
+    // The formula as it reads right now; a data column says so.
+    s.columnFormulaText->setPlainText(column.isFormula()
+            ? QString::fromUtf8("=") + QString::fromStdString(ses(view).formulas().renderSource(
+                  core::ColumnKey{table->id(), column.id}))
+            : QString::fromUtf8("（普通数据列，没有列公式）"));
+    s.columnFormulaClearButton->setEnabled(column.isFormula());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2837,6 +2956,7 @@ static void refreshAll(InspectorView* view)
     InspectorState& s = st(view);
     s.loading = true;
     refreshTablePage(view);
+    refreshColumnPage(view);
     refreshCellPage(view);
     refreshTextPage(view);
     refreshArrangePage(view);

@@ -93,9 +93,8 @@ std::unique_ptr<core::Table> makeTable(const core::DocumentModel& model, core::E
 
 // ---- AddObjectCommand -----------------------------------------------------------------------
 
-AddObjectCommand::AddObjectCommand(std::unique_ptr<core::CanvasObject> object, std::vector<CopiedFormula> formulas)
+AddObjectCommand::AddObjectCommand(std::unique_ptr<core::CanvasObject> object)
     : object_(std::move(object))
-    , formulas_(std::move(formulas))
 {
 }
 
@@ -129,7 +128,6 @@ bool AddObjectCommand::execute(CommandContext& ctx, std::string& error)
         // Redo: the id (and name) are remembered; enforce the z-order too.
         addCopyWithZOrder(ctx, *object_);
     }
-    storeFormulas(ctx, formulas_);
     return true;
 }
 

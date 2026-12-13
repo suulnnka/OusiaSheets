@@ -52,6 +52,8 @@ public:
         double cornerHandleRadius = 7.5; // [○] next to both
         double dividerTolerance = 5.0;   // how far from a boundary a click still resizes
         double dropArrowSize = 12.0;     // the v at the right of a strip cell
+        double formulaBadgeWidth = 20.0; // the fx badge in the strip cell of a formula column
+        double formulaBadgeHeight = 15.0;
     };
 
     enum class Zone : std::uint8_t {
@@ -67,6 +69,7 @@ public:
         AddRowHandle,
         AddCornerHandle,
         CardMargin,
+        FormulaBadge,  // the fx badge in the strip cell of Hit::col, a formula column
     };
 
     // The control drawn inside a cell (PRD section 5), from the cell's controlJson.
@@ -103,9 +106,9 @@ public:
     bool isActive() const;
     // The selected cells of this table, drawn as a blue frame with a fill; unset clears it.
     void setSelection(std::optional<CellRange> selection);
-    // Where the references of the formula being edited point.
+    // Where the references of the column formula being edited point.
     void setReferenceHighlights(const std::vector<ReferenceHighlight>& highlights);
-    // Cells whose formula is still being computed show a small pulsing mark.
+    // Cells of formula columns that are still being computed show a small mark.
     void setPendingCells(const std::vector<CellRange>& pending);
 
     // ---- geometry ----------------------------------------------------------------------
@@ -127,6 +130,12 @@ public:
     // The rectangle a cell occupies: a merged cell spans its whole range.
     QRectF cellRect(int row, int col) const;
     QRectF rangeRect(const CellRange& range) const;
+    // The strip cell of column *col* of an active table.
+    QRectF columnStripRect(int col) const;
+    // The fx badge at the right of the strip cell of the formula column *col*:
+    // where a click opens the column's formula. Empty for a data column, a
+    // query table or an inactive table.
+    QRectF formulaBadgeRect(int col) const;
     // The whole row of the name of an active table (the handle included).
     QRectF titleRect() const;
     // Where the name is written; shown whenever the table shows a title.
@@ -147,7 +156,8 @@ public:
 
     // What *local* belongs to. *visibleArea* is the part of the item that is
     // on screen (an empty rectangle means all of it); where frozen header
-    // rows or columns are pinned inside it, a point there hits them.
+    // rows or columns are pinned inside it, a point there hits them. The fx
+    // badge of a formula column's strip cell is its own zone.
     Hit hitTest(const QPointF& local, const QRectF& visibleArea = QRectF()) const;
 
     // ---- painting ----------------------------------------------------------------------

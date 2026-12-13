@@ -75,16 +75,14 @@ struct Fixture {
     core::DocumentModel& model() { return session.model(); }
     core::Table& table() { return *model().tableById(tableId); }
 
-    // The 2 x 2 copy source: a number, a text, a formula =A2*2 with its
-    // computed value and a value with a bold style and a percent format.
+    // The 2 x 2 copy source: a number, a text and a value with a bold style
+    // and a percent format. Column D is a formula column: "A2 * 2" in every
+    // data row.
     void fillCopySource()
     {
         core::Table& t = table();
         model().cellAtPos(tableId, 1, 0).value = core::CellValue::number(21.0);
         model().cellAtPos(tableId, 1, 1).value = core::CellValue::text("你好");
-        std::vector<std::pair<core::CellKey, std::string>> formula;
-        formula.emplace_back(keyAt(t, 2, 0), "A2*2");
-        REQUIRE(session.execute(std::make_unique<app::SetFormulasCommand>(formula)));
         model().cellAtPos(tableId, 2, 1).value = core::CellValue::number(0.125);
         core::CellStyle bold;
         bold.bold = true;
@@ -93,6 +91,8 @@ struct Fixture {
             = model().internFormat(core::CellFormat::defaultsFor(core::FormatKind::Percent));
         REQUIRE(session.execute(std::make_unique<app::SetCellStylesCommand>(
             std::vector<core::CellKey>{keyAt(t, 2, 1)}, boldId, percentId)));
+        REQUIRE(session.execute(std::make_unique<app::SetColumnFormulaCommand>(
+            core::ColumnKey{tableId, t.colIdAt(3)}, "A2 * 2")));
     }
 
     // A text box on the canvas, added through its command.
@@ -135,12 +135,14 @@ const std::vector<std::unique_ptr<core::CanvasObject>>& sheetObjects(Fixture& f)
 
 // ---- cells -----------------------------------------------------------------------------------
 
-TEST_CASE("Copying cells puts values, formulas, styles and formats on the clipboard and a paste shifts formulas",
+TEST_CASE("Copying cells puts values, styles and formats on the clipboard; a paste leaves formula columns to their formulas",
     "[services][clipboard]")
 {
     Fixture f;
     f.fillCopySource();
 
+    // A part of the table: what a formula column computes travels as the
+    // value it shows — a formula is a property of the column.
     const CellRange source{1, 0, 2, 1}; // rows 2..3, columns A..B
     REQUIRE(f.clipboard.copyCells(f.tableId, source, ClipboardService::Action::Copy));
     CHECK_FALSE(f.failedSignalled);
@@ -149,38 +151,78 @@ TEST_CASE("Copying cells puts values, formulas, styles and formats on the clipbo
     REQUIRE(ClipboardService::hasCells(system));
     CHECK(system->mimeData()->hasText());
     CHECK(system->mimeData()->hasHtml());
-    CHECK(system->text() == QString::fromUtf8("21\t你好\n42\t12.5%"));
+    CHECK(system->text() == QString::fromUtf8("21\t你好\n\t12.5%"));
     CHECK(system->mimeData()->html().contains("<table>"));
 
-    // Two columns to the right: what read A2 now reads C2.
+    // Two columns to the right. Column D computes its data rows: the paste
+    // gives them their look, and leaves their values to the formula.
     REQUIRE(f.clipboard.pasteCells(f.tableId, 1, 2));
     CHECK_FALSE(f.failedSignalled);
     core::Table& t = f.table();
 
-    CHECK(t.cell(t.rowIdAt(1), t.colIdAt(2))->value.number() == Catch::Approx(21.0));
-    CHECK(t.cell(t.rowIdAt(1), t.colIdAt(3))->value.text() == "你好");
-    const core::Cell* shifted = t.cell(t.rowIdAt(2), t.colIdAt(2));
-    REQUIRE(shifted != nullptr);
-    REQUIRE(shifted->isFormula());
-    CHECK(shifted->formula == "C2*2");
-    CHECK(shifted->cached.number() == Catch::Approx(42.0));
+    CHECK(t.valueAt(1, 2).number() == Catch::Approx(21.0));
+    CHECK(t.valueAt(2, 2).isEmpty());
+    CHECK(t.valueAt(1, 3).number() == Catch::Approx(42.0)); // not the pasted "你好"
+    CHECK(t.valueAt(2, 3).number() == Catch::Approx(42.0)); // nor the pasted 0.125
+    CHECK(t.cols[3].formulaSource == "A2 * 2");
+    CHECK(t.isComputed(2, 3));
 
     const core::Cell* styled = t.cell(t.rowIdAt(2), t.colIdAt(3));
     REQUIRE(styled != nullptr);
-    CHECK(styled->value.number() == Catch::Approx(0.125));
-    REQUIRE(styled->styleId != 0);
+    CHECK(styled->styleId != 0);
     CHECK(f.model().styles().find(styled->styleId)->bold);
     REQUIRE(styled->formatId != 0);
     CHECK(f.model().formats().find(styled->formatId)->kind == core::FormatKind::Percent);
-    CHECK(TableGraphicsItem::displayText(f.model(), t, 2, 3) == QLatin1String("12.5%"));
 
     // One undo step takes the whole paste back.
     REQUIRE(f.session.undo());
     CHECK(t.cell(t.rowIdAt(1), t.colIdAt(2)) == nullptr);
     CHECK(t.cell(t.rowIdAt(2), t.colIdAt(2)) == nullptr);
+    CHECK(t.cell(t.rowIdAt(2), t.colIdAt(3))->styleId == 0);
+    CHECK(t.valueAt(1, 3).number() == Catch::Approx(42.0));
 }
 
-TEST_CASE("Cutting cells empties them and undo restores values and the formula", "[services][clipboard]")
+TEST_CASE("Whole columns carry their formulas with them", "[services][clipboard]")
+{
+    Fixture f;
+    core::Table& t = f.table();
+    f.model().cellAtPos(f.tableId, 1, 0).value = core::CellValue::number(21.0);
+    f.model().cellAtPos(f.tableId, 1, 1).value = core::CellValue::number(4.0);
+    REQUIRE(f.session.execute(std::make_unique<app::SetColumnFormulaCommand>(
+        core::ColumnKey{f.tableId, t.colIdAt(2)}, "A + B")));
+    REQUIRE(t.valueAt(1, 2).number() == Catch::Approx(25.0));
+
+    // Column C whole, onto column D: D is a formula column now, and what the
+    // formula read by its column follows the move.
+    REQUIRE(f.clipboard.copyCells(f.tableId, CellRange{0, 2, 5, 2}, ClipboardService::Action::Copy));
+    CHECK(QApplication::clipboard()->text() == QString::fromUtf8("\n25\n0\n0\n0\n0"));
+    REQUIRE(f.clipboard.pasteCells(f.tableId, 0, 3));
+    CHECK_FALSE(f.failedSignalled);
+    CHECK(t.cols[3].isFormula());
+    CHECK(t.cols[3].formulaSource == "B + C");
+    CHECK(t.valueAt(1, 3).number() == Catch::Approx(29.0)); // 4 + 25
+    CHECK(t.cols[2].formulaSource == "A + B"); // the source stays
+
+    // A data column pasted over a formula column makes it a data column again.
+    REQUIRE(f.clipboard.copyCells(f.tableId, CellRange{0, 0, 5, 0}, ClipboardService::Action::Copy));
+    REQUIRE(f.clipboard.pasteCells(f.tableId, 0, 2));
+    CHECK_FALSE(f.failedSignalled);
+    CHECK_FALSE(t.cols[2].isFormula());
+    CHECK(t.valueAt(1, 2).number() == Catch::Approx(21.0));
+    for (int row = 2; row < 6; ++row) {
+        CHECK(t.valueAt(row, 2).isEmpty());
+    }
+    CHECK(t.valueAt(1, 3).number() == Catch::Approx(25.0)); // 4 + 21
+
+    // One undo step: the formula column is back, with what it computed.
+    REQUIRE(f.session.undo());
+    CHECK(t.cols[2].isFormula());
+    CHECK(t.cols[2].formulaSource == "A + B");
+    CHECK(t.valueAt(1, 2).number() == Catch::Approx(25.0));
+    CHECK(t.valueAt(1, 3).number() == Catch::Approx(29.0));
+}
+
+TEST_CASE("Cutting cells empties them and undo restores the values", "[services][clipboard]")
 {
     Fixture f;
     f.fillCopySource();
@@ -188,10 +230,9 @@ TEST_CASE("Cutting cells empties them and undo restores values and the formula",
 
     REQUIRE(f.clipboard.copyCells(f.tableId, CellRange{1, 0, 2, 1}, ClipboardService::Action::Cut));
 
-    // Everything that held a value or a formula is empty; the style stays.
+    // Everything that held a value is empty; the style stays.
     CHECK(t.cell(t.rowIdAt(1), t.colIdAt(0)) == nullptr);
     CHECK(t.cell(t.rowIdAt(1), t.colIdAt(1)) == nullptr);
-    CHECK(t.cell(t.rowIdAt(2), t.colIdAt(0)) == nullptr);
     const core::Cell* styled = t.cell(t.rowIdAt(2), t.colIdAt(1));
     REQUIRE(styled != nullptr);
     CHECK(styled->value.isEmpty());
@@ -201,10 +242,38 @@ TEST_CASE("Cutting cells empties them and undo restores values and the formula",
     REQUIRE(f.session.undo());
     CHECK(t.cell(t.rowIdAt(1), t.colIdAt(0))->value.number() == Catch::Approx(21.0));
     CHECK(t.cell(t.rowIdAt(1), t.colIdAt(1))->value.text() == "你好");
-    const core::Cell* formula = t.cell(t.rowIdAt(2), t.colIdAt(0));
-    REQUIRE(formula != nullptr);
-    REQUIRE(formula->isFormula());
-    CHECK(formula->cached.number() == Catch::Approx(42.0));
+    CHECK(t.cell(t.rowIdAt(2), t.colIdAt(1))->value.number() == Catch::Approx(0.125));
+}
+
+TEST_CASE("Cutting a whole formula column takes its formula along, and a paste gives it back",
+    "[services][clipboard]")
+{
+    Fixture f;
+    f.fillCopySource();
+    core::Table& t = f.table();
+
+    REQUIRE(f.clipboard.copyCells(f.tableId, CellRange{0, 3, 5, 3}, ClipboardService::Action::Cut));
+    CHECK_FALSE(f.failedSignalled);
+    CHECK_FALSE(t.cols[3].isFormula());
+    for (int row = 0; row < 6; ++row) {
+        CHECK(t.valueAt(row, 3).isEmpty());
+    }
+
+    // Onto column E: the formula column is there now.
+    REQUIRE(f.clipboard.pasteCells(f.tableId, 0, 4));
+    CHECK_FALSE(f.failedSignalled);
+    CHECK(t.cols[4].isFormula());
+    CHECK(t.cols[4].formulaSource == "A2 * 2");
+    for (int row = 1; row < 6; ++row) {
+        CHECK(t.valueAt(row, 4).number() == Catch::Approx(42.0));
+    }
+
+    // The undo of the cut puts the formula back where it was.
+    REQUIRE(f.session.undo());
+    REQUIRE(f.session.undo());
+    CHECK(t.cols[3].isFormula());
+    CHECK(t.valueAt(1, 3).number() == Catch::Approx(42.0));
+    CHECK_FALSE(t.cols[4].isFormula());
 }
 
 TEST_CASE("Pasting rectangular text reads every field like typed input", "[services][clipboard]")
@@ -225,13 +294,14 @@ TEST_CASE("Pasting rectangular text reads every field like typed input", "[servi
     CHECK(f.model().formats().find(percent->formatId)->kind == core::FormatKind::Percent);
     CHECK(t.cell(t.rowIdAt(5), t.colIdAt(1))->value.text() == "world");
 
-    // A formula typed as text pastes as a formula.
+    // Text carries values only: "=1+2" is a formula of no column, and stays
+    // the text it is.
     system->setText("=1+2");
     REQUIRE(f.clipboard.pasteCells(f.tableId, 3, 0));
     const core::Cell* formula = t.cell(t.rowIdAt(3), t.colIdAt(0));
     REQUIRE(formula != nullptr);
-    REQUIRE(formula->isFormula());
-    CHECK(formula->cached.number() == Catch::Approx(3.0));
+    CHECK(formula->value.text() == "=1+2");
+    CHECK_FALSE(t.isFormulaColumn(0));
 
     // Each paste is one undo step.
     REQUIRE(f.session.undo());
@@ -321,11 +391,11 @@ TEST_CASE("Copying and pasting objects duplicates tables and text boxes in one u
     CHECK(pastedBox->x() == Catch::Approx(640.0));
     CHECK(pastedBox->y() == Catch::Approx(500.0));
 
-    // The pasted table carries its cells; the formula has a computed value.
-    const core::Cell* formula = pastedTable->cell(pastedTable->rowIdAt(2), pastedTable->colIdAt(0));
-    REQUIRE(formula != nullptr);
-    REQUIRE(formula->isFormula());
-    CHECK(formula->cached.number() == Catch::Approx(42.0));
+    // The pasted table carries its cells and the formula of its column,
+    // computed for its own rows.
+    REQUIRE(pastedTable->cols[3].isFormula());
+    CHECK(pastedTable->cols[3].formulaSource == "A2 * 2");
+    CHECK(pastedTable->valueAt(1, 3).number() == Catch::Approx(42.0));
 
     // The copy is independent: its rows are new, and its formula reads them
     // (table_rows.id is a primary key of the document file).
@@ -334,8 +404,8 @@ TEST_CASE("Copying and pasting objects duplicates tables and text boxes in one u
     }
     REQUIRE(f.session.execute(std::make_unique<app::EditCellsCommand>(
         std::vector<std::pair<core::CellKey, core::CellValue>>{{keyAt(f.table(), 1, 0), core::CellValue::number(5.0)}})));
-    CHECK(f.table().valueAt(2, 0).number() == Catch::Approx(10.0));
-    CHECK(pastedTable->valueAt(2, 0).number() == Catch::Approx(42.0));
+    CHECK(f.table().valueAt(1, 3).number() == Catch::Approx(10.0));
+    CHECK(pastedTable->valueAt(1, 3).number() == Catch::Approx(42.0));
     REQUIRE(f.session.undo()); // the edit
 
     // One undo step removes everything the paste added.

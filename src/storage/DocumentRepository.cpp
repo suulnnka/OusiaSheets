@@ -74,19 +74,20 @@ constexpr const char* kRowUpsert =
     " default_style_id=excluded.default_style_id";
 
 constexpr const char* kColUpsert =
-    "INSERT INTO table_cols(id, table_id, order_key, width, hidden, default_style_id)"
-    " VALUES(?1, ?2, ?3, ?4, ?5, ?6)"
+    "INSERT INTO table_cols(id, table_id, order_key, width, hidden, default_style_id, formula_source,"
+    " formula_ir_json)"
+    " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
     " ON CONFLICT(id) DO UPDATE SET table_id=excluded.table_id, order_key=excluded.order_key,"
-    " width=excluded.width, hidden=excluded.hidden, default_style_id=excluded.default_style_id";
+    " width=excluded.width, hidden=excluded.hidden, default_style_id=excluded.default_style_id,"
+    " formula_source=excluded.formula_source, formula_ir_json=excluded.formula_ir_json";
 
 constexpr const char* kCellUpsert =
-    "INSERT INTO cells(table_id, row_id, col_id, value_type, num_value, raw_text, formula_source,"
-    " formula_ir_json, cached_type, cached_num, cached_text, error_code, error_message, style_id,"
+    "INSERT INTO cells(table_id, row_id, col_id, value_type, num_value, raw_text,"
+    " cached_type, cached_num, cached_text, error_code, error_message, style_id,"
     " format_id, control_json, updated_at)"
-    " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+    " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
     " ON CONFLICT(table_id, row_id, col_id) DO UPDATE SET value_type=excluded.value_type,"
-    " num_value=excluded.num_value, raw_text=excluded.raw_text, formula_source=excluded.formula_source,"
-    " formula_ir_json=excluded.formula_ir_json, cached_type=excluded.cached_type,"
+    " num_value=excluded.num_value, raw_text=excluded.raw_text, cached_type=excluded.cached_type,"
     " cached_num=excluded.cached_num, cached_text=excluded.cached_text, error_code=excluded.error_code,"
     " error_message=excluded.error_message, style_id=excluded.style_id, format_id=excluded.format_id,"
     " control_json=excluded.control_json, updated_at=excluded.updated_at";
@@ -277,14 +278,6 @@ core::Status pruneMissingIds(SqliteConnection& db, const char* tableName,
 
 // ---- value / cell conversion ------------------------------------------------------------------
 
-// A cell is a formula when it carries the marker type; formula text without
-// the marker (documents assembled without the formula engine) counts too, so
-// that what fillCell() reads back is the same cell.
-bool isFormulaCell(const core::Cell& cell)
-{
-    return cell.value.type() == core::CellValueType::Formula || !cell.formula.empty();
-}
-
 // Numeric payloads (number/boolean/date-time/duration) share one column,
 // strings and JSON go to the text column, errors use the error columns.
 void bindValue(Statement& stmt, int typeIndex, int numIndex, int textIndex, int errorCodeIndex,
@@ -322,7 +315,7 @@ void bindValue(Statement& stmt, int typeIndex, int numIndex, int textIndex, int 
         stmt.bind(errorMessageIndex, value.errorMessage());
         break;
     case CellValueType::Empty:
-    case CellValueType::Formula:
+    case CellValueType::Computed:
         stmt.bind(numIndex, nullptr);
         stmt.bind(textIndex, nullptr);
         stmt.bind(errorCodeIndex, 0);
@@ -339,36 +332,33 @@ enum CellParam {
     pValueType = 4,
     pNumValue = 5,
     pRawText = 6,
-    pFormulaSource = 7,
-    pFormulaIr = 8,
-    pCachedType = 9,
-    pCachedNum = 10,
-    pCachedText = 11,
-    pErrorCode = 12,
-    pErrorMessage = 13,
-    pStyleId = 14,
-    pFormatId = 15,
-    pControlJson = 16,
-    pUpdatedAt = 17,
+    pCachedType = 7,
+    pCachedNum = 8,
+    pCachedText = 9,
+    pErrorCode = 10,
+    pErrorMessage = 11,
+    pStyleId = 12,
+    pFormatId = 13,
+    pControlJson = 14,
+    pUpdatedAt = 15,
 };
 
+// *computed* marks the data row cell of a formula column: its value is the
+// result the engine cached (cells.value_type = 6, the result in cached_*).
+// Every other cell is a literal.
 void bindCell(Statement& stmt, EntityId tableId, EntityId rowId, EntityId colId, const core::Cell& cell,
-    std::int64_t now)
+    std::int64_t now, bool computed)
 {
     stmt.bind(pTableId, static_cast<std::int64_t>(tableId));
     stmt.bind(pRowId, static_cast<std::int64_t>(rowId));
     stmt.bind(pColId, static_cast<std::int64_t>(colId));
-    if (isFormulaCell(cell)) {
-        stmt.bind(pValueType, static_cast<int>(core::CellValueType::Formula));
+    if (computed) {
+        stmt.bind(pValueType, static_cast<int>(core::CellValueType::Computed));
         stmt.bind(pNumValue, nullptr);
         stmt.bind(pRawText, nullptr);
-        bindText(stmt, pFormulaSource, cell.formula);
-        bindText(stmt, pFormulaIr, cell.formulaIr);
-        bindValue(stmt, pCachedType, pCachedNum, pCachedText, pErrorCode, pErrorMessage, cell.cached);
+        bindValue(stmt, pCachedType, pCachedNum, pCachedText, pErrorCode, pErrorMessage, cell.value);
     } else {
         bindValue(stmt, pValueType, pNumValue, pRawText, pErrorCode, pErrorMessage, cell.value);
-        stmt.bind(pFormulaSource, nullptr);
-        stmt.bind(pFormulaIr, nullptr);
         stmt.bind(pCachedType, 0);
         stmt.bind(pCachedNum, nullptr);
         stmt.bind(pCachedText, nullptr);
@@ -402,7 +392,7 @@ core::CellValue readValue(int rawType, double num, const std::string& text, int 
         }
         return core::CellValue::error(static_cast<core::ErrorCode>(errorCode), errorMessage);
     case CellValueType::Empty:
-    case CellValueType::Formula:
+    case CellValueType::Computed:
         break;
     }
     return core::CellValue();
@@ -416,35 +406,27 @@ enum CellColumn {
     cValueType = 3,
     cNumValue = 4,
     cRawText = 5,
-    cFormulaSource = 6,
-    cFormulaIr = 7,
-    cCachedType = 8,
-    cCachedNum = 9,
-    cCachedText = 10,
-    cErrorCode = 11,
-    cErrorMessage = 12,
-    cStyleId = 13,
-    cFormatId = 14,
-    cControlJson = 15,
+    cCachedType = 6,
+    cCachedNum = 7,
+    cCachedText = 8,
+    cErrorCode = 9,
+    cErrorMessage = 10,
+    cStyleId = 11,
+    cFormatId = 12,
+    cControlJson = 13,
 };
 
 void fillCell(const Statement& stmt, core::Cell& cell)
 {
     const int valueType = static_cast<int>(stmt.int64(cValueType));
-    const double num = stmt.real(cNumValue);
-    const std::string rawText = stmt.text(cRawText);
     const int errorCode = static_cast<int>(stmt.int64(cErrorCode));
     const std::string errorMessage = stmt.text(cErrorMessage);
-
-    const std::string formulaSource = stmt.text(cFormulaSource);
-    if (valueType == static_cast<int>(core::CellValueType::Formula) || !formulaSource.empty()) {
-        cell.value = core::CellValue::formula();
-        cell.formula = formulaSource;
-        cell.formulaIr = stmt.text(cFormulaIr);
-        cell.cached = readValue(static_cast<int>(stmt.int64(cCachedType)), stmt.real(cCachedNum),
+    if (valueType == static_cast<int>(core::CellValueType::Computed)) {
+        // The cached result of a formula column's data row.
+        cell.value = readValue(static_cast<int>(stmt.int64(cCachedType)), stmt.real(cCachedNum),
             stmt.text(cCachedText), errorCode, errorMessage);
     } else {
-        cell.value = readValue(valueType, num, rawText, errorCode, errorMessage);
+        cell.value = readValue(valueType, stmt.real(cNumValue), stmt.text(cRawText), errorCode, errorMessage);
     }
     cell.styleId = stmt.isNull(cStyleId) ? 0 : static_cast<std::int32_t>(stmt.int64(cStyleId));
     cell.formatId = stmt.isNull(cFormatId) ? 0 : static_cast<std::int32_t>(stmt.int64(cFormatId));
@@ -617,6 +599,8 @@ void bindColRecord(Statement& stmt, EntityId tableId, const core::Table::Column&
     stmt.bind(4, column.width);
     bindBool(stmt, 5, column.hidden);
     bindPoolId(stmt, 6, column.styleId);
+    bindText(stmt, 7, column.formulaSource);
+    bindText(stmt, 8, column.formulaIr);
 }
 
 void bindStyleRecord(Statement& stmt, std::int32_t id, const core::CellStyle& style)
@@ -824,7 +808,7 @@ core::Status writeTableContent(SqliteConnection& db, const core::Table& table, s
                 if (cell.isBlank()) {
                     continue; // the store stays sparse
                 }
-                bindCell(stmt, table.id(), row.id, colId, cell, now);
+                bindCell(stmt, table.id(), row.id, colId, cell, now, table.isComputed(table.rowPos(row.id), table.colPos(colId)));
                 if (!stmt.step(&error) && !error.empty()) {
                     return sqlFailure(kCellUpsert, error);
                 }
@@ -1235,7 +1219,8 @@ core::Status applyPlan(SqliteConnection& db, const core::DocumentModel& model, c
                     if (cell.isBlank()) {
                         continue;
                     }
-                    bindCell(cellStmt, tableId, rowId, colId, cell, now);
+                    bindCell(cellStmt, tableId, rowId, colId, cell, now,
+                        table->isComputed(table->rowPos(rowId), table->colPos(colId)));
                     if (!cellStmt.step(&error) && !error.empty()) {
                         return sqlFailure(kCellUpsert, error);
                     }
@@ -1317,7 +1302,8 @@ core::Status applyPlan(SqliteConnection& db, const core::DocumentModel& model, c
                 const core::Table* table = model.tableById(key.tableId);
                 const core::Cell* cell = table != nullptr ? table->cell(key.rowId, key.colId) : nullptr;
                 if (cell != nullptr && !cell->isBlank()) {
-                    bindCell(upsertStmt, key.tableId, key.rowId, key.colId, *cell, now);
+                    bindCell(upsertStmt, key.tableId, key.rowId, key.colId, *cell, now,
+                        table->isComputed(table->rowPos(key.rowId), table->colPos(key.colId)));
                     if (!upsertStmt.step(&error) && !error.empty()) {
                         return sqlFailure(kCellUpsert, error);
                     }
@@ -1502,8 +1488,8 @@ void indexTableAxes(LoadContext& context)
 core::Status loadTableCols(SqliteConnection& db, core::DocumentModel& model, LoadContext& context)
 {
     static constexpr const char* kSql =
-        "SELECT id, table_id, order_key, width, hidden, default_style_id FROM table_cols"
-        " ORDER BY table_id, order_key, id";
+        "SELECT id, table_id, order_key, width, hidden, default_style_id, formula_source, formula_ir_json"
+        " FROM table_cols ORDER BY table_id, order_key, id";
     return queryRows(db, kSql, [&](const Statement& stmt) {
         const auto it = context.tables.find(static_cast<EntityId>(stmt.int64(1)));
         if (it == context.tables.end()) {
@@ -1515,14 +1501,16 @@ core::Status loadTableCols(SqliteConnection& db, core::DocumentModel& model, Loa
         core::Table::Column& column = table.appendColumn(id, stmt.int64(2), stmt.real(3));
         column.hidden = stmt.int64(4) != 0;
         column.styleId = stmt.isNull(5) ? 0 : static_cast<std::int32_t>(stmt.int64(5));
+        column.formulaSource = stmt.text(6);
+        column.formulaIr = stmt.text(7);
     });
 }
 
 core::Status loadCells(SqliteConnection& db, core::DocumentModel& model, LoadContext& context)
 {
     static constexpr const char* kSql =
-        "SELECT table_id, row_id, col_id, value_type, num_value, raw_text, formula_source,"
-        " formula_ir_json, cached_type, cached_num, cached_text, error_code, error_message,"
+        "SELECT table_id, row_id, col_id, value_type, num_value, raw_text,"
+        " cached_type, cached_num, cached_text, error_code, error_message,"
         " style_id, format_id, control_json FROM cells";
     return queryRows(db, kSql, [&](const Statement& stmt) {
         const EntityId rowId = static_cast<EntityId>(stmt.int64(cRowId));

@@ -1,6 +1,7 @@
 // What text typed into a cell means and how it is stored (PRD sections 4.3
-// and 5): the input rules on top of the core input parser, and the two
-// commands a commit runs.
+// and 5): the input rules on top of the core input parser, and the command a
+// commit runs. A cell holds a literal only; formulas are properties of the
+// column (doc 04 section 2.1).
 //
 // CellInput.h names core::CellKey and core::DocumentModel without including
 // their headers, so the model header must come first.
@@ -17,13 +18,7 @@ namespace ousia::ui {
 CellInput interpretCellInput(std::string_view text, const core::CellFormat& currentFormat)
 {
     CellInput input;
-    if (const std::optional<std::string> source = core::formulaSourceOf(text)) {
-        input.kind = CellInput::Kind::Formula;
-        input.formula = *source;
-        return input;
-    }
     const core::ParsedInput parsed = core::parseCellInput(text, currentFormat);
-    input.kind = CellInput::Kind::Value;
     input.value = parsed.value;
     input.percentInput = parsed.percentInput;
     input.dateTimeInput = parsed.dateTimeInput;
@@ -54,18 +49,12 @@ bool commitCellInput(app::DocumentSession& session, const core::CellKey& cell, s
     const core::CellFormat format = currentFormatOf(session.model(), *table, cell);
     const CellInput input = interpretCellInput(text, format);
 
-    if (input.kind == CellInput::Kind::Formula) {
-        return session.execute(std::make_unique<app::SetFormulasCommand>(
-            std::vector{std::make_pair(cell, input.formula)}, /*allowInvalid=*/true));
-    }
-
     // Leave the undo stack alone when the text would change nothing.
     const core::Cell* existing = table->cell(cell.rowId, cell.colId);
     if (input.value.isEmpty() && (existing == nullptr || existing->isBlank())) {
         return true;
     }
-    const bool unchanged = existing != nullptr && !existing->isFormula() && existing->value == input.value
-        && !input.percentInput;
+    const bool unchanged = existing != nullptr && existing->value == input.value && !input.percentInput;
     if (unchanged) {
         return true;
     }
@@ -91,12 +80,8 @@ bool commitCellInput(app::DocumentSession& session, const core::CellKey& cell, s
     return true;
 }
 
-std::string editableText(const core::DocumentModel& document, const core::Cell& cell)
+std::string editableText(const core::DocumentModel& /*document*/, const core::Cell& cell)
 {
-    (void)document;
-    if (cell.isFormula()) {
-        return "=" + cell.formula;
-    }
     return cell.value.toPlainString();
 }
 

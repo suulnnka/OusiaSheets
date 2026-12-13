@@ -2,6 +2,7 @@
 
 #include "core/model/Document.h"
 #include "core/model/Grid.h"
+#include "core/model/QueryTable.h"
 #include "core/model/Table.h"
 #include "core/util/ColumnLabel.h"
 #include "core/util/Text.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <functional>
 #include <unordered_set>
 #include <utility>
 
@@ -17,6 +19,9 @@ namespace ousia::formula {
 namespace {
 
 constexpr std::size_t kNpos = std::string::npos;
+// "$" plus more digits than this is an identifier, not a row offset.
+constexpr std::int64_t kMaxRowDelta = 1000000;
+constexpr std::size_t kMaxCellNameLetters = 4;
 
 template <typename T, std::size_t N>
 bool contains(const T (&array)[N], std::string_view word)
@@ -60,6 +65,18 @@ bool isAsciiLetter(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
+bool isDigit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+// As the tokenizer sees it: a letter, a digit, "_" or "$", or any byte of a
+// multi-byte character.
+bool isIdentifierChar(char c)
+{
+    return isAsciiLetter(c) || isDigit(c) || c == '_' || c == '$' || static_cast<unsigned char>(c) >= 0x80;
+}
+
 std::optional<std::int64_t> parseDigits(std::string_view digits)
 {
     if (digits.empty() || digits.size() > 9) {
@@ -67,7 +84,7 @@ std::optional<std::int64_t> parseDigits(std::string_view digits)
     }
     std::int64_t value = 0;
     for (const char c : digits) {
-        if (c < '0' || c > '9') {
+        if (!isDigit(c)) {
             return std::nullopt;
         }
         value = value * 10 + (c - '0');
@@ -75,69 +92,66 @@ std::optional<std::int64_t> parseDigits(std::string_view digits)
     return value;
 }
 
-// A cell coordinate as JavaScript sees it: one identifier such as "$A$1", "B12", "ab3".
-struct Coord {
+// A cell name as the grammar spells it (doc 04 section 2.4): capital letters
+// and a positive row number, "B2" or "AA10". Lower case never names a cell.
+struct CellName {
     int col = -1;
     std::int64_t row = -1; // 1-based
-    bool lockCol = false;
-    bool lockRow = false;
 };
 
-std::optional<Coord> parseCellPattern(std::string_view text)
+std::optional<CellName> parseCellName(std::string_view text)
 {
     std::size_t i = 0;
-    Coord coord;
-    if (i < text.size() && text[i] == '$') {
-        coord.lockCol = true;
+    while (i < text.size() && text[i] >= 'A' && text[i] <= 'Z') {
         ++i;
     }
-    const std::size_t lettersStart = i;
-    while (i < text.size() && isAsciiLetter(text[i])) {
-        ++i;
-    }
-    const std::string_view letters = text.substr(lettersStart, i - lettersStart);
-    if (letters.empty() || letters.size() > 4) {
+    const std::string_view letters = text.substr(0, i);
+    if (letters.empty() || letters.size() > kMaxCellNameLetters) {
         return std::nullopt;
-    }
-    if (i < text.size() && text[i] == '$') {
-        coord.lockRow = true;
-        ++i;
     }
     const auto row = parseDigits(text.substr(i));
     const auto col = core::columnIndex(letters);
     if (!row || !col || *row < 1) {
         return std::nullopt;
     }
-    coord.col = *col;
-    coord.row = *row;
-    return coord;
+    return CellName{*col, *row};
 }
 
-// A bare column letter run such as "B" or "AA".
-std::optional<int> parseColumnPattern(std::string_view text)
+// A column named by its letter: capital letters and nothing else, "B", "AA".
+std::optional<int> parseColumnLetters(std::string_view text)
 {
     if (text.empty() || text.size() > 3) {
         return std::nullopt;
     }
     for (const char c : text) {
-        if (!isAsciiLetter(c)) {
+        if (c < 'A' || c > 'Z') {
             return std::nullopt;
         }
     }
     return core::columnIndex(text);
 }
 
-std::optional<std::int64_t> parseRowNumber(const Token& token)
+// The title of a column: what a formula may name it by. Tables show the text
+// of their last header row, query tables their result column name.
+std::string columnTitleOf(const core::Grid& grid, int colPos)
 {
-    return token.type == TokenType::Number ? parseDigits(token.text) : std::nullopt;
+    if (const auto* table = dynamic_cast<const core::Table*>(&grid)) {
+        return table->columnTitle(colPos);
+    }
+    if (const auto* query = dynamic_cast<const core::QueryTable*>(&grid)) {
+        return colPos >= 0 && colPos < static_cast<int>(query->result.columns.size())
+            ? query->result.columns[static_cast<std::size_t>(colPos)]
+            : std::string();
+    }
+    return {};
 }
 
 // Collects every identifier a formula declares anywhere (locals, parameters,
 // catch bindings, class and function names). A declared identifier is never
-// read as a cell reference, whatever block it was declared in: treating the
-// names flat keeps the rule predictable, and the only cost is that a formula
-// which shadows a cell name in an inner block cannot also use that name for
-// the cell in an outer block.
+// read as a reference, whatever block it was declared in: treating the names
+// flat keeps the rule predictable, and the only cost is that a formula which
+// shadows a column name in an inner block cannot also use that name for the
+// column in an outer block.
 class DeclarationCollector {
 public:
     const std::unordered_set<std::string>& names() const { return names_; }
@@ -362,17 +376,16 @@ public:
 
     // Where the references stand in the source; valid after run().
     const std::vector<PillSpan>& spans() const { return spans_; }
-
     void run(FormulaIr& ir)
     {
         ir_ = &ir;
-        std::size_t rangeColon = kNpos; // a ":" already consumed inside a range
-        bool pendingThunk = false;      // the next "," / ")" belong to a thunked call
+        bool pendingThunk = false; // the next "," / ")" belong to a thunked call
 
         for (std::size_t i = 0; i < tokens_.size(); ++i) {
             const Token& token = tokens_[i];
-            if (token.type == TokenType::Ident && tryAll(i)) {
-                i += 5;
+            std::size_t allEnd = 0;
+            if (token.type == TokenType::Ident && tryAll(i, allEnd)) {
+                i = allEnd - 1;
                 continue;
             }
             if (token.type == TokenType::Ident && tryThunkedCall(i, pendingThunk)) {
@@ -383,26 +396,28 @@ public:
                 const int used = parseReference(i, ref);
                 if (used > 0) {
                     ref.slot = static_cast<int>(ir_->refs.size());
+                    const std::size_t last = i + static_cast<std::size_t>(used) - 1;
                     copyUpTo(token.offset);
-                    out_ += ref.isSingleCell() ? "__C(" : "__R(";
+                    out_ += ref.isSingleValue() ? "__C(" : "__R(";
                     out_ += std::to_string(ref.slot);
                     out_ += ')';
-                    const std::size_t last = i + static_cast<std::size_t>(used) - 1;
                     copied_ = endOf(tokens_[last]);
                     spans_.push_back(PillSpan{token.offset, copied_ - token.offset, ref.slot});
                     ir_->refs.push_back(std::move(ref));
-                    if (used == 3) {
-                        rangeColon = i + 1;
-                    }
-                    i += static_cast<std::size_t>(used) - 1;
+                    // The tokens of the reference — a range's ":" included —
+                    // never reach emit(), so a range colon is never taken for
+                    // the colon of a conditional expression.
+                    i = last;
                     noteValue(contexts_.back());
                     continue;
                 }
             }
-            emit(token, i, rangeColon, pendingThunk);
+            emit(token, i, pendingThunk);
         }
         copyUpTo(source_.size());
-        ir.text = std::move(out_);
+        // What surrounds the formula is not part of it: the stored source and
+        // the rendered one both start at the first token.
+        ir.text = core::trimCopy(out_);
     }
 
 private:
@@ -421,7 +436,21 @@ private:
         bool templateHole = false;
     };
 
-    enum class ColonKind { None, Range, Case, Ternary, Label, Key };
+    enum class ColonKind { None, Case, Ternary, Label, Key };
+
+    // A column as a reference names it: by its letter or by its header title,
+    // spelled with or without brackets.
+    struct ColumnName {
+        std::string text;
+        bool bracketed = false;
+        std::size_t lastToken = 0; // the identifier, or the closing bracket
+        std::size_t textEnd = 0;   // byte offset just past the name
+    };
+
+    struct ResolvedColumn {
+        core::EntityId colId = core::kInvalidId;
+        bool byTitle = false;
+    };
 
     std::size_t endOf(const Token& token) const { return token.offset + token.text.size(); }
 
@@ -455,6 +484,30 @@ private:
         return i > 0 && (tokens_[i - 1].is(".") || tokens_[i - 1].is("?."));
     }
 
+    // Whether an expression may begin at *index*: after an operator, an
+    // opening bracket, a comma, or a keyword like "return"; not after a
+    // value, which is what tells "a[0]" from a bracketed column name.
+    bool startsExpression(std::size_t index) const
+    {
+        if (index == 0) {
+            return true;
+        }
+        const Token& prev = tokens_[index - 1];
+        if (prev.is(".") || prev.is("?.")) {
+            return false; // "obj.[key]" and "obj?.[key]" are member accesses
+        }
+        if (prev.type == TokenType::Ident) {
+            static constexpr std::string_view kWords[]{"return", "typeof", "case", "in", "of", "instanceof",
+                "new", "delete", "void", "throw", "yield", "await", "else", "do"};
+            return contains(kWords, prev.text);
+        }
+        if (prev.type != TokenType::Punct) {
+            return false;
+        }
+        static constexpr std::string_view kValues[]{")", "]", "}", ";", "=>", "++", "--"};
+        return !contains(kValues, prev.text);
+    }
+
     void noteCall(std::size_t i)
     {
         const std::string_view name = tokens_[i].text;
@@ -474,7 +527,7 @@ private:
     bool canStartReference(std::size_t i) const
     {
         const Token& token = tokens_[i];
-        if (token.type != TokenType::Ident && token.type != TokenType::Number && token.type != TokenType::String && !token.is("@")) {
+        if (token.type != TokenType::Ident && token.type != TokenType::String && !token.is("[")) {
             return false;
         }
         // Property names, calls and statement labels are always JavaScript.
@@ -491,6 +544,14 @@ private:
         // "foo:" at the start of a statement is a label.
         if (ctx.kind == Context::Kind::Block && ctx.statementStart && i + 1 < tokens_.size() && tokens_[i + 1].is(":")) {
             return false;
+        }
+        if (token.is("[")) {
+            // A bracketed column name begins an expression; "a[0]" and the
+            // "[key]" of an object literal do not.
+            if (ctx.kind == Context::Kind::Object && ctx.keyPosition) {
+                return false;
+            }
+            return startsExpression(i);
         }
         if (token.type == TokenType::Ident && isDeclared(token.text)) {
             return false;
@@ -599,25 +660,6 @@ private:
         return resolveGrid(sheet, qualifiers == 2 ? table : sheet, qualifiers == 2);
     }
 
-    // Index just past the "]" matching the "[" at *open*; 0 when malformed.
-    std::size_t readBracketed(std::size_t open, std::string& title) const
-    {
-        if (open >= tokens_.size() || !tokens_[open].is("[")) {
-            return 0;
-        }
-        int depth = 0;
-        for (std::size_t k = open; k < tokens_.size(); ++k) {
-            if (tokens_[k].is("[")) {
-                ++depth;
-            } else if (tokens_[k].is("]") && --depth == 0) {
-                const std::size_t start = endOf(tokens_[open]);
-                title = std::string(source_.substr(start, tokens_[k].offset - start));
-                return k + 1;
-            }
-        }
-        return 0;
-    }
-
     core::EntityId rowIdAt(const core::Grid* grid, std::int64_t row) const
     {
         if (grid == nullptr || row < 1) {
@@ -642,26 +684,141 @@ private:
         return grid->colIdAt(col);
     }
 
+    // Reads the column name starting at *j*: a letter run or a title as one
+    // identifier, or a title in brackets.
+    bool readColumnName(std::size_t j, ColumnName& out) const
+    {
+        if (j >= tokens_.size()) {
+            return false;
+        }
+        const Token& token = tokens_[j];
+        if (token.is("[")) {
+            int depth = 0;
+            for (std::size_t k = j; k < tokens_.size(); ++k) {
+                if (tokens_[k].is("[")) {
+                    ++depth;
+                } else if (tokens_[k].is("]") && --depth == 0) {
+                    const std::size_t start = endOf(tokens_[j]);
+                    out.text.assign(source_.substr(start, tokens_[k].offset - start));
+                    out.bracketed = true;
+                    out.lastToken = k;
+                    out.textEnd = endOf(tokens_[k]);
+                    // "[]" and "[1, 2]" are array literals, and so is "[0]":
+                    // a title may start with a digit ("[2026 单价]"), but a
+                    // number alone in brackets is a number.
+                    if (k == j + 2 && tokens_[j + 1].type == TokenType::Number) {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (token.type != TokenType::Ident) {
+            return false;
+        }
+        // "B$1" and "余额$-1" leave the tokenizer with the start of the row
+        // offset glued to the name: the name ends at the first "$".
+        const std::size_t dollar = token.text.find('$');
+        out.text.assign(token.text.substr(0, dollar));
+        out.bracketed = false;
+        out.lastToken = j;
+        out.textEnd = token.offset + out.text.size();
+        return !out.text.empty();
+    }
+
+    // The row offset that follows a column name without a space: "$1", "$-1"
+    // (doc 04 section 2.4). *delta* counts rows up: -1 for "$1", +1 for "$-1".
+    bool readOffset(const ColumnName& name, int& delta, std::size_t& lastToken) const
+    {
+        std::size_t p = name.textEnd;
+        if (p >= source_.size() || source_[p] != '$') {
+            return false;
+        }
+        ++p;
+        const bool negative = p < source_.size() && source_[p] == '-';
+        if (negative) {
+            ++p;
+        }
+        const std::size_t digitsStart = p;
+        while (p < source_.size() && isDigit(source_[p])) {
+            ++p;
+        }
+        // "B$x", "B$1x": that is an identifier, not an offset.
+        if (p == digitsStart || (p < source_.size() && isIdentifierChar(source_[p]))) {
+            return false;
+        }
+        const auto value = parseDigits(source_.substr(digitsStart, p - digitsStart));
+        if (!value || *value > kMaxRowDelta) {
+            return false;
+        }
+        // The name's own token must end inside the offset, never before it:
+        // "B $1" has a space, which separates the two.
+        const Token& last = tokens_[name.lastToken];
+        if (last.offset + last.text.size() > p) {
+            return false;
+        }
+        delta = negative ? static_cast<int>(*value) : -static_cast<int>(*value);
+        lastToken = name.lastToken;
+        while (lastToken + 1 < tokens_.size() && tokens_[lastToken + 1].offset < p) {
+            ++lastToken;
+        }
+        return true;
+    }
+
+    // Which column *name* names in *grid*, or none when it names none.
+    // Letters come first, so that "B" is column B even where a column is
+    // titled "B"; a bare title has to be spellable without brackets.
+    std::optional<ResolvedColumn> resolveColumn(const core::Grid* grid, int qualifiers, const ColumnName& name)
+    {
+        if (grid == nullptr || name.text.empty()) {
+            return std::nullopt; // no column is titled "" — one without a title goes by its letter
+        }
+        if (!name.bracketed) {
+            if (const auto index = parseColumnLetters(name.text); index.has_value()) {
+                if (*index >= grid->colCount()) {
+                    return std::nullopt; // a letter beyond the last column is an ordinary identifier
+                }
+                return ResolvedColumn{colIdAt(grid, *index), false};
+            }
+            if (qualifiers > 0) {
+                return std::nullopt; // another table's columns are named by letter or in brackets
+            }
+            if (FormulaCompiler::titleNeedsBrackets(name.text, globals())) {
+                return std::nullopt; // "Date", "2026 单价": only "[…]" spells this title
+            }
+        }
+        core::EntityId found = core::kInvalidId;
+        int matches = 0;
+        for (int c = 0; c < grid->colCount(); ++c) {
+            if (columnTitleOf(*grid, c) == name.text) {
+                found = grid->colIdAt(c);
+                ++matches;
+            }
+        }
+        if (matches == 0) {
+            return std::nullopt;
+        }
+        if (matches > 1) {
+            // "[单价]" cannot tell the columns apart either: only a letter can.
+            ambiguous_ = name.text;
+        }
+        return ResolvedColumn{found, true};
+    }
+
+    const std::vector<std::string>& globals() const
+    {
+        static const std::vector<std::string> kEmpty;
+        return env_.globalNames != nullptr ? *env_.globalNames : kEmpty;
+    }
+
     // Parses the reference starting at *i*. Returns the number of tokens it
     // covers, or 0 when the tokens are plain JavaScript.
-    int parseReference(std::size_t i, RefSlot& out) const
+    int parseReference(std::size_t i, RefSlot& out)
     {
         const Token& token = tokens_[i];
 
-        // @[title]: the formula's own row in the titled column.
-        if (token.is("@")) {
-            std::string title;
-            const std::size_t past = readBracketed(i + 1, title);
-            if (past == 0) {
-                return 0;
-            }
-            out.kind = RefSlot::Kind::TitleCell;
-            out.tableId = env_.where.tableId;
-            out.title = std::move(title);
-            return static_cast<int>(past - i);
-        }
-
-        // [Sheet::][Table::] tail
+        // [Sheet::][Table::] then the reference.
         std::size_t j = i;
         std::string first;
         std::string second;
@@ -677,111 +834,125 @@ private:
             }
         }
 
-        const Token& head = tokens_[j];
-        RefSlot ref;
-        if (head.type == TokenType::Ident) {
-            if (const auto start = parseCellPattern(head.text); start.has_value()) {
+        // A cell, or the rectangle between two cells: B2, B2:C5, 税率表::B2.
+        if (tokens_[j].type == TokenType::Ident) {
+            if (const auto start = parseCellName(tokens_[j].text); start.has_value()) {
                 const bool pair = j + 2 < tokens_.size() && tokens_[j + 1].is(":") && colonSeparatesRange(j + 1)
                     && tokens_[j + 2].type == TokenType::Ident;
-                const auto end = pair ? parseCellPattern(tokens_[j + 2].text) : std::nullopt;
+                const auto end = pair ? parseCellName(tokens_[j + 2].text) : std::nullopt;
                 core::Grid* grid = referenceGrid(first, second, qualifiers);
-                ref.kind = end.has_value() ? RefSlot::Kind::Range : RefSlot::Kind::Cell;
+                RefSlot ref;
+                ref.kind = end.has_value() ? RefSlot::Kind::RangeAbs : RefSlot::Kind::CellAbs;
                 ref.explicitTable = qualifiers > 0;
                 ref.tableId = grid != nullptr ? grid->id() : core::kInvalidId;
-                ref.startRowId = rowIdAt(grid, start->row);
-                ref.startColId = colIdAt(grid, start->col);
-                ref.lockStartRow = start->lockRow;
-                ref.lockStartCol = start->lockCol;
+                ref.rowId = rowIdAt(grid, start->row);
+                ref.colId = colIdAt(grid, start->col);
                 if (end.has_value()) {
+                    ref.startRowId = ref.rowId;
+                    ref.startColId = ref.colId;
                     ref.endRowId = rowIdAt(grid, end->row);
                     ref.endColId = colIdAt(grid, end->col);
-                    ref.lockEndRow = end->lockRow;
-                    ref.lockEndCol = end->lockCol;
                 }
                 out = std::move(ref);
                 return static_cast<int>(j - i) + (end.has_value() ? 3 : 1);
             }
-            if (const auto startCol = parseColumnPattern(head.text); startCol.has_value()) {
-                const auto endCol = j + 2 < tokens_.size() && tokens_[j + 1].is(":") && colonSeparatesRange(j + 1)
-                    ? parseColumnPattern(tokens_[j + 2].text)
-                    : std::nullopt;
-                if (!endCol.has_value()) {
-                    return 0;
-                }
-                core::Grid* grid = referenceGrid(first, second, qualifiers);
-                ref.kind = RefSlot::Kind::ColRange;
-                ref.explicitTable = qualifiers > 0;
-                ref.tableId = grid != nullptr ? grid->id() : core::kInvalidId;
-                ref.startColId = colIdAt(grid, *startCol);
-                ref.endColId = colIdAt(grid, *endCol);
-                out = std::move(ref);
-                return static_cast<int>(j - i) + 3;
-            }
+        }
+
+        // A column of the formula's own table, so many rows up or down; or
+        // whole columns: 单价, 余额$1, B:B, 销售表::[金额].
+        ColumnName name;
+        if (!readColumnName(j, name)) {
+            return 0;
+        }
+        int delta = 0;
+        std::size_t last = name.lastToken;
+        const bool hasOffset = readOffset(name, delta, last);
+        // A "$" inside the name's token that is no offset ("B$x") makes the
+        // whole token an identifier.
+        if (!hasOffset && tokens_[name.lastToken].text.find('$') != std::string::npos) {
             return 0;
         }
 
-        if (head.type == TokenType::Number && qualifiers == 0) {
-            const auto startRow = parseRowNumber(head);
-            const bool pair = startRow.has_value() && j + 2 < tokens_.size() && tokens_[j + 1].is(":")
-                && colonSeparatesRange(j + 1);
-            const auto endRow = pair ? parseRowNumber(tokens_[j + 2]) : std::nullopt;
-            if (!endRow.has_value()) {
-                return 0;
-            }
-            core::Grid* grid = ownGrid();
-            ref.kind = RefSlot::Kind::RowRange;
-            ref.tableId = env_.where.tableId;
-            ref.startRowId = rowIdAt(grid, *startRow);
-            ref.endRowId = rowIdAt(grid, *endRow);
-            out = std::move(ref);
-            return 3;
+        core::Grid* grid = referenceGrid(first, second, qualifiers);
+        // A row offset is relative to the row being computed, which only the
+        // formula's own table has.
+        if (hasOffset && qualifiers > 0) {
+            return 0;
+        }
+        const auto column = resolveColumn(grid, qualifiers, name);
+        if (!column.has_value()) {
+            return 0;
         }
 
-        if (qualifiers > 0 && head.is("[")) {
-            std::string title;
-            const std::size_t past = readBracketed(j, title);
-            if (past == 0) {
-                return 0;
+        if (!hasOffset && last + 2 < tokens_.size() && tokens_[last + 1].is(":") && colonSeparatesRange(last + 1)) {
+            ColumnName endName;
+            if (readColumnName(last + 2, endName)) {
+                int endDelta = 0;
+                std::size_t endLast = endName.lastToken;
+                const bool endOffset = readOffset(endName, endDelta, endLast);
+                const bool endGlued = tokens_[endName.lastToken].text.find('$') != std::string::npos;
+                std::optional<ResolvedColumn> endColumn;
+                if (!endOffset && !endGlued) {
+                    endColumn = resolveColumn(grid, qualifiers, endName);
+                }
+                if (endColumn.has_value()) {
+                    RefSlot ref;
+                    ref.kind = RefSlot::Kind::ColRange;
+                    ref.explicitTable = qualifiers > 0;
+                    ref.tableId = grid != nullptr ? grid->id() : core::kInvalidId;
+                    ref.startColId = column->colId;
+                    ref.endColId = endColumn->colId;
+                    ref.useHeaderName = column->byTitle;
+                    out = std::move(ref);
+                    return static_cast<int>(endName.lastToken - i) + 1;
+                }
             }
-            core::Grid* grid = referenceGrid(first, second, qualifiers);
-            ref.kind = RefSlot::Kind::TitleRange;
+        }
+
+        RefSlot ref;
+        if (qualifiers > 0) {
+            // Another table has no "current row": its column is a whole-column area.
+            ref.kind = RefSlot::Kind::ColRange;
             ref.explicitTable = true;
             ref.tableId = grid != nullptr ? grid->id() : core::kInvalidId;
-            ref.title = std::move(title);
-            out = std::move(ref);
-            return static_cast<int>(past - i);
+            ref.startColId = column->colId;
+            ref.endColId = column->colId;
+            ref.useHeaderName = column->byTitle;
+        } else {
+            ref.kind = RefSlot::Kind::ColRel;
+            ref.tableId = env_.where.tableId;
+            ref.colId = column->colId;
+            ref.rowDelta = delta;
+            ref.useHeaderName = column->byTitle;
         }
-        return 0;
+        out = std::move(ref);
+        return static_cast<int>(last - i) + 1;
     }
 
     // ALL(B:B): a whole-column reference that keeps the header and footer rows.
-    bool tryAll(std::size_t i)
+    bool tryAll(std::size_t i, std::size_t& end)
     {
         const Token& token = tokens_[i];
-        if (token.text != "ALL" || isDeclared(token.text) || isAfterDot(i) || i + 5 >= tokens_.size()
-            || !tokens_[i + 1].is("(") || !tokens_[i + 3].is(":") || !tokens_[i + 5].is(")")) {
+        if (token.text != "ALL" || isDeclared(token.text) || isAfterDot(i) || i + 1 >= tokens_.size()
+            || !tokens_[i + 1].is("(")) {
             return false;
         }
-        const auto startCol = tokens_[i + 2].type == TokenType::Ident ? parseColumnPattern(tokens_[i + 2].text) : std::nullopt;
-        const auto endCol = tokens_[i + 4].type == TokenType::Ident ? parseColumnPattern(tokens_[i + 4].text) : std::nullopt;
-        if (!startCol.has_value() || !endCol.has_value()) {
-            return false;
-        }
-        core::Grid* grid = ownGrid();
         RefSlot ref;
-        ref.kind = RefSlot::Kind::ColRange;
+        const int used = parseReference(i + 2, ref);
+        const std::size_t close = i + 2 + static_cast<std::size_t>(used);
+        if (used == 0 || ref.kind != RefSlot::Kind::ColRange || close >= tokens_.size() || !tokens_[close].is(")")) {
+            return false;
+        }
         ref.includeBands = true;
-        ref.tableId = env_.where.tableId;
         ref.slot = static_cast<int>(ir_->refs.size());
-        ref.startColId = colIdAt(grid, *startCol);
-        ref.endColId = colIdAt(grid, *endCol);
         copyUpTo(token.offset);
         out_ += "__R(";
         out_ += std::to_string(ref.slot);
         out_ += ')';
-        copied_ = endOf(tokens_[i + 5]);
+        copied_ = endOf(tokens_[close]);
         spans_.push_back(PillSpan{token.offset, copied_ - token.offset, ref.slot});
         ir_->refs.push_back(std::move(ref));
+        end = close + 1;
         noteValue(contexts_.back());
         return true;
     }
@@ -821,7 +992,7 @@ private:
         return !contains(kStatementEnds, prev.text);
     }
 
-    void emit(const Token& token, std::size_t index, std::size_t rangeColon, bool& pendingThunk)
+    void emit(const Token& token, std::size_t index, bool& pendingThunk)
     {
         if (token.is("(")) {
             // Kept open until the matching ")" below; thunks are marked at
@@ -894,9 +1065,7 @@ private:
                 context.keyPosition = true;
             }
         } else if (token.is(":")) {
-            if (index == rangeColon) {
-                colonKind_ = ColonKind::Range;
-            } else if (context.casePending) {
+            if (context.casePending) {
                 context.casePending = false;
                 colonKind_ = ColonKind::Case;
             } else if (context.ternaries > 0) {
@@ -918,6 +1087,11 @@ private:
         }
     }
 
+public:
+    // The title that named more than one column, if any did.
+    std::string ambiguous_;
+
+private:
     std::string_view source_;
     const std::vector<Token>& tokens_;
     const FormulaCompiler::Environment& env_;
@@ -985,6 +1159,10 @@ CompileResult FormulaCompiler::compile(std::string_view source, const Environmen
     collector.collect(tokens);
     Transpiler transpiler(source, tokens, env, collector.names());
     transpiler.run(ir);
+    if (!transpiler.ambiguous_.empty()) {
+        result.error = "列名“" + transpiler.ambiguous_ + "”在本表中不唯一，请改用列字母引用";
+        return result;
+    }
 
     result.ir = std::move(ir);
     result.sourceSpans = transpiler.spans();
@@ -1016,23 +1194,50 @@ std::optional<ReferenceBounds> FormulaCompiler::resolveReference(const core::Gri
 {
     ReferenceBounds bounds;
     bounds.grid = &grid;
-    const int bodyEnd = grid.rowCount() - grid.footerRows() - 1;
+    // A relative reference needs a data row to count from; without one (the
+    // first row of an empty selection, a band row) the first data row serves.
+    const int base = grid.isBodyRow(formulaRow) ? formulaRow : grid.firstBodyRow();
 
     switch (ref.kind) {
-    case RefSlot::Kind::Cell:
-    case RefSlot::Kind::Range: {
+    case RefSlot::Kind::ColRel: {
+        const int col = grid.colPos(ref.colId);
+        if (col < 0) {
+            return std::nullopt;
+        }
+        bounds.col1 = col;
+        bounds.col2 = col;
+        const int target = base + ref.rowDelta;
+        if (target < grid.firstBodyRow() || target >= grid.firstBodyRow() + grid.bodyRowCount()) {
+            bounds.row1 = 1; // past the first or last data row: an empty reference, read as null
+            bounds.row2 = 0;
+            return bounds;
+        }
+        bounds.row1 = target;
+        bounds.row2 = target;
+        return bounds;
+    }
+    case RefSlot::Kind::CellAbs: {
+        const int row = grid.rowPos(ref.rowId);
+        const int col = grid.colPos(ref.colId);
+        if (row < 0 || col < 0) {
+            return std::nullopt;
+        }
+        bounds.row1 = bounds.row2 = row;
+        bounds.col1 = bounds.col2 = col;
+        return bounds;
+    }
+    case RefSlot::Kind::RangeAbs: {
         const int r1 = grid.rowPos(ref.startRowId);
         const int r2 = grid.rowPos(ref.endRowId);
         const int c1 = grid.colPos(ref.startColId);
         const int c2 = grid.colPos(ref.endColId);
-        const bool single = ref.kind == RefSlot::Kind::Cell;
-        if (r1 < 0 || c1 < 0 || (!single && (r2 < 0 || c2 < 0))) {
+        if (r1 < 0 || r2 < 0 || c1 < 0 || c2 < 0) {
             return std::nullopt;
         }
-        bounds.row1 = std::min(r1, single ? r1 : r2);
-        bounds.row2 = std::max(r1, single ? r1 : r2);
-        bounds.col1 = std::min(c1, single ? c1 : c2);
-        bounds.col2 = std::max(c1, single ? c1 : c2);
+        bounds.row1 = std::min(r1, r2);
+        bounds.row2 = std::max(r1, r2);
+        bounds.col1 = std::min(c1, c2);
+        bounds.col2 = std::max(c1, c2);
         return bounds;
     }
     case RefSlot::Kind::ColRange: {
@@ -1044,39 +1249,7 @@ std::optional<ReferenceBounds> FormulaCompiler::resolveReference(const core::Gri
         bounds.col1 = std::min(c1, c2);
         bounds.col2 = std::max(c1, c2);
         bounds.row1 = ref.includeBands ? 0 : grid.headerRows();
-        bounds.row2 = ref.includeBands ? grid.rowCount() - 1 : bodyEnd;
-        return bounds;
-    }
-    case RefSlot::Kind::RowRange: {
-        const int r1 = grid.rowPos(ref.startRowId);
-        const int r2 = grid.rowPos(ref.endRowId);
-        if (r1 < 0 || r2 < 0) {
-            return std::nullopt;
-        }
-        bounds.row1 = std::min(r1, r2);
-        bounds.row2 = std::max(r1, r2);
-        bounds.col1 = 0;
-        bounds.col2 = grid.colCount() - 1;
-        return bounds;
-    }
-    case RefSlot::Kind::TitleCell:
-    case RefSlot::Kind::TitleRange: {
-        const int col = grid.colPos(grid.columnByTitle(ref.title));
-        if (col < 0) {
-            return std::nullopt;
-        }
-        bounds.col1 = col;
-        bounds.col2 = col;
-        if (ref.kind == RefSlot::Kind::TitleCell) {
-            if (formulaRow < 0 || formulaRow >= grid.rowCount()) {
-                return std::nullopt;
-            }
-            bounds.row1 = formulaRow;
-            bounds.row2 = formulaRow;
-        } else {
-            bounds.row1 = grid.headerRows();
-            bounds.row2 = bodyEnd;
-        }
+        bounds.row2 = ref.includeBands ? grid.rowCount() - 1 : grid.rowCount() - grid.footerRows() - 1;
         return bounds;
     }
     }
@@ -1095,12 +1268,39 @@ bool FormulaCompiler::needsQuoting(std::string_view name)
     }
     for (const char c : name) {
         const auto raw = static_cast<unsigned char>(c);
-        const bool identifierPart = isAsciiLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '$' || raw >= 0x80;
+        const bool identifierPart = isAsciiLetter(c) || isDigit(c) || c == '_' || c == '$' || raw >= 0x80;
         if (!identifierPart) {
             return true;
         }
     }
     return false;
+}
+
+bool FormulaCompiler::titleNeedsBrackets(std::string_view title, const std::vector<std::string>& globalNames)
+{
+    if (title.empty()) {
+        return true;
+    }
+    // An identifier without "$", which the grammar reads as the start of a
+    // row offset.
+    const auto lead = static_cast<unsigned char>(title.front());
+    if (!(isAsciiLetter(title.front()) || title.front() == '_' || lead >= 0x80)) {
+        return true;
+    }
+    for (const char c : title) {
+        const auto raw = static_cast<unsigned char>(c);
+        if (!(isAsciiLetter(c) || isDigit(c) || c == '_' || raw >= 0x80)) {
+            return true;
+        }
+    }
+    if (isReservedWord(title)) {
+        return true;
+    }
+    // "A1" is a cell; the column of that title has to be bracketed.
+    if (parseCellName(title).has_value()) {
+        return true;
+    }
+    return std::find(globalNames.begin(), globalNames.end(), title) != globalNames.end();
 }
 
 namespace {
@@ -1121,16 +1321,6 @@ std::string quotedName(std::string_view name)
     return out;
 }
 
-std::string columnText(int col, bool locked)
-{
-    return (locked ? "$" : "") + core::columnLabel(col);
-}
-
-std::string rowText(int row, bool locked)
-{
-    return (locked ? "$" : "") + std::to_string(row + 1);
-}
-
 // "[Sheet::][Table::]" whenever the reader needs it to find the table.
 std::string tablePrefix(const core::DocumentModel& document, const core::Grid& grid, const Location& where, bool explicitTable)
 {
@@ -1147,30 +1337,78 @@ std::string tablePrefix(const core::DocumentModel& document, const core::Grid& g
     return prefix;
 }
 
+// "$1" for the row above, "$-1" for the row below; nothing for this row.
+std::string offsetText(int rowDelta)
+{
+    if (rowDelta == 0) {
+        return {};
+    }
+    return rowDelta < 0 ? "$" + std::to_string(-static_cast<std::int64_t>(rowDelta))
+                        : "$-" + std::to_string(rowDelta);
+}
+
+// How a column of *table* is named: its title when it was named by it and
+// still has one, else its letter.
+std::string columnText(const core::Table& table, int colPos, bool byTitle, const std::vector<std::string>& globalNames)
+{
+    if (byTitle) {
+        const std::string title = table.columnTitle(colPos);
+        if (!title.empty()) {
+            return FormulaCompiler::titleNeedsBrackets(title, globalNames) ? "[" + title + "]" : title;
+        }
+    }
+    return core::columnLabel(colPos);
+}
+
 // A reference with every id resolved; "#REF!" when an anchor is gone.
-std::string renderReference(const core::DocumentModel& document, const RefSlot& ref, const Location& where)
+std::string renderReference(const core::DocumentModel& document, const RefSlot& ref, const Location& where,
+    const std::vector<std::string>& globalNames)
 {
     const auto bounds = FormulaCompiler::resolveReference(document, ref, where);
     if (!bounds.has_value()) {
         return "#REF!";
     }
     const core::Grid& grid = *bounds->grid;
-    const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);
 
     switch (ref.kind) {
-    case RefSlot::Kind::Cell:
-        return prefix + columnText(bounds->col1, ref.lockStartCol) + rowText(bounds->row1, ref.lockStartRow);
-    case RefSlot::Kind::Range:
-        return prefix + columnText(bounds->col1, ref.lockStartCol) + rowText(bounds->row1, ref.lockStartRow) + ":"
-            + columnText(bounds->col2, ref.lockEndCol) + rowText(bounds->row2, ref.lockEndRow);
-    case RefSlot::Kind::ColRange:
-        return prefix + columnText(bounds->col1, false) + ":" + columnText(bounds->col2, false);
-    case RefSlot::Kind::RowRange:
-        return prefix + rowText(bounds->row1, false) + ":" + rowText(bounds->row2, false);
-    case RefSlot::Kind::TitleCell:
-        return "@[" + ref.title + "]";
-    case RefSlot::Kind::TitleRange:
-        return prefix + "[" + ref.title + "]";
+    case RefSlot::Kind::ColRel: {
+        const auto* table = dynamic_cast<const core::Table*>(&grid);
+        if (table == nullptr) {
+            return "#REF!";
+        }
+        return columnText(*table, bounds->col1, ref.useHeaderName, globalNames) + offsetText(ref.rowDelta);
+    }
+    case RefSlot::Kind::CellAbs: {
+        const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);
+        return prefix + core::columnLabel(bounds->col1) + std::to_string(bounds->row1 + 1);
+    }
+    case RefSlot::Kind::RangeAbs: {
+        const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);
+        return prefix + core::columnLabel(bounds->col1) + std::to_string(bounds->row1 + 1) + ":"
+            + core::columnLabel(bounds->col2) + std::to_string(bounds->row2 + 1);
+    }
+    case RefSlot::Kind::ColRange: {
+        const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);
+        std::string text;
+        if (ref.useHeaderName) {
+            // A title of another table is bracketed, as it was written.
+            const bool own = grid.id() == where.tableId;
+            const auto titleOf = [&](int colPos) {
+                const std::string title = columnTitleOf(grid, colPos);
+                if (title.empty()) {
+                    return core::columnLabel(colPos);
+                }
+                return !own || FormulaCompiler::titleNeedsBrackets(title, globalNames) ? "[" + title + "]" : title;
+            };
+            // One column of another table is spelled "[title]"; bare, a
+            // title of the formula's own table would be read as one value.
+            const bool single = bounds->col1 == bounds->col2 && !own && !columnTitleOf(grid, bounds->col1).empty();
+            text = single ? titleOf(bounds->col1) : titleOf(bounds->col1) + ":" + titleOf(bounds->col2);
+        } else {
+            text = core::columnLabel(bounds->col1) + ":" + core::columnLabel(bounds->col2);
+        }
+        return ref.includeBands ? "ALL(" + prefix + text + ")" : prefix + text;
+    }
     }
     return "#REF!";
 }
@@ -1179,6 +1417,12 @@ std::string renderReference(const core::DocumentModel& document, const RefSlot& 
 
 std::vector<PillSpan> FormulaCompiler::pillSpans(const core::DocumentModel& document, const FormulaIr& ir,
     const Location& where, std::string* renderedText)
+{
+    return pillSpans(document, ir, where, {}, renderedText);
+}
+
+std::vector<PillSpan> FormulaCompiler::pillSpans(const core::DocumentModel& document, const FormulaIr& ir,
+    const Location& where, const std::vector<std::string>& globalNames, std::string* renderedText)
 {
     // Thunk markers vanish; the user sees IFERROR(…) again.
     std::string text = core::replaceAll(ir.text, "__T1", "");
@@ -1209,7 +1453,7 @@ std::vector<PillSpan> FormulaCompiler::pillSpans(const core::DocumentModel& docu
             continue;
         }
         out.append(text, pos, hit - pos);
-        const std::string label = renderReference(document, ir.refs[static_cast<std::size_t>(slot)], where);
+        const std::string label = renderReference(document, ir.refs[static_cast<std::size_t>(slot)], where, globalNames);
         spans.push_back(PillSpan{out.size(), label.size(), slot});
         out += label;
         pos = digitsEnd + 1;
@@ -1224,105 +1468,119 @@ std::vector<PillSpan> FormulaCompiler::pillSpans(const core::DocumentModel& docu
 std::string FormulaCompiler::referenceText(const core::DocumentModel& document, const Location& where,
     core::EntityId gridId, const CellRect& rect, bool explicitTable)
 {
-    return referenceText(document, where, gridId, rect, ReferenceLocks{}, explicitTable);
-}
-
-std::string FormulaCompiler::referenceText(const core::DocumentModel& document, const Location& where,
-    core::EntityId gridId, const CellRect& rect, const ReferenceLocks& locks, bool explicitTable)
-{
     const core::Grid* grid = document.gridById(gridId);
     if (grid == nullptr || rect.row1 < 0 || rect.col1 < 0 || rect.row2 < rect.row1 || rect.col2 < rect.col1
-        || rect.row2 >= grid->rowCount() || rect.col2 >= grid->colCount()) {
+        || rect.col2 >= grid->colCount()
+        || (!rect.wholeColumns && rect.row2 >= grid->rowCount())) {
         return {};
     }
     RefSlot ref;
     ref.tableId = gridId;
     ref.explicitTable = explicitTable;
-    ref.lockStartRow = locks.startRow;
-    ref.lockStartCol = locks.startCol;
-    ref.lockEndRow = locks.endRow;
-    ref.lockEndCol = locks.endCol;
     if (rect.wholeColumns) {
         ref.kind = RefSlot::Kind::ColRange;
         ref.startColId = grid->colIdAt(rect.col1);
         ref.endColId = grid->colIdAt(rect.col2);
-    } else if (rect.wholeRows) {
-        ref.kind = RefSlot::Kind::RowRange;
-        ref.startRowId = grid->rowIdAt(rect.row1);
-        ref.endRowId = grid->rowIdAt(rect.row2);
+        // A column with a title goes by it, as the relative reference to a
+        // column of the formula's own table does — but only where the
+        // brackets are allowed to stand: in front of another table's name.
+        const bool named = explicitTable || gridId != where.tableId;
+        if (named && rect.col1 == rect.col2) {
+            ref.useHeaderName = !columnTitleOf(*grid, rect.col1).empty();
+        }
     } else {
-        ref.kind = rect.row1 == rect.row2 && rect.col1 == rect.col2 ? RefSlot::Kind::Cell : RefSlot::Kind::Range;
-        ref.startRowId = grid->rowIdAt(rect.row1);
-        ref.startColId = grid->colIdAt(rect.col1);
-        ref.endRowId = grid->rowIdAt(rect.row2);
-        ref.endColId = grid->colIdAt(rect.col2);
+        ref.rowId = grid->rowIdAt(rect.row1);
+        ref.colId = grid->colIdAt(rect.col1);
+        if (rect.row1 == rect.row2 && rect.col1 == rect.col2) {
+            ref.kind = RefSlot::Kind::CellAbs;
+        } else {
+            ref.kind = RefSlot::Kind::RangeAbs;
+            ref.startRowId = ref.rowId;
+            ref.startColId = ref.colId;
+            ref.endRowId = grid->rowIdAt(rect.row2);
+            ref.endColId = grid->colIdAt(rect.col2);
+        }
     }
-    return renderReference(document, ref, where);
+    return renderReference(document, ref, where, {});
 }
 
-std::string FormulaCompiler::renderSource(const core::DocumentModel& document, const FormulaIr& ir, const Location& where)
+std::string FormulaCompiler::columnReferenceText(const core::DocumentModel& document, const Location& where, int colPos,
+    int rowDelta, const std::vector<std::string>& globalNames)
+{
+    const auto* table = document.tableById(where.tableId);
+    if (table == nullptr || colPos < 0 || colPos >= table->colCount()) {
+        return {};
+    }
+    return columnText(*table, colPos, true, globalNames) + offsetText(rowDelta);
+}
+
+std::string FormulaCompiler::renderSource(const core::DocumentModel& document, const FormulaIr& ir, const Location& where,
+    const std::vector<std::string>& globalNames)
 {
     std::string text;
-    pillSpans(document, ir, where, &text);
+    pillSpans(document, ir, where, globalNames, &text);
     return text;
 }
 
-FormulaIr FormulaCompiler::shifted(const core::DocumentModel& document, const FormulaIr& ir, const Location& from,
-    const Location& to)
+FormulaIr FormulaCompiler::shifted(const core::DocumentModel& document, const FormulaIr& ir, const core::ColumnKey& from,
+    const core::ColumnKey& to)
 {
     FormulaIr out = ir;
-    const int dRow = to.rowPos - from.rowPos;
-    const int dCol = to.colPos - from.colPos;
+    const auto* source = document.tableById(from.tableId);
+    const auto* target = document.tableById(to.tableId);
+    const int fromPos = source != nullptr ? source->colPos(from.colId) : -1;
+    const int toPos = target != nullptr ? target->colPos(to.colId) : -1;
 
+    // A column of the formula's own table moves with the formula: read row
+    // by row (B, B$1) or as a whole (B:B). A cell named by its coordinates,
+    // and anything of another table, stays where it is.
+    const auto ownColumn = [&from](const RefSlot& ref) {
+        return ref.tableId == from.tableId
+            && (ref.kind == RefSlot::Kind::ColRel || (ref.kind == RefSlot::Kind::ColRange && !ref.explicitTable));
+    };
+    const auto shifted = [&](core::EntityId colId) {
+        if (colId == core::kInvalidId || source == nullptr || target == nullptr || source->colPos(colId) < 0) {
+            return core::kInvalidId;
+        }
+        const int position = source->colPos(colId) + (toPos - fromPos);
+        return position >= 0 && position < target->colCount() ? target->colIdAt(position) : core::kInvalidId;
+    };
     for (auto& ref : out.refs) {
-        // References without a table prefix belong to the formula's table
-        // and therefore move along when the formula is copied to another one.
-        const bool follows = !ref.explicitTable;
-        const core::Grid* source = document.gridById(follows ? from.tableId : ref.tableId);
-        const core::Grid* target = document.gridById(follows ? to.tableId : ref.tableId);
-        if (follows) {
-            ref.tableId = to.tableId;
+        if (!ownColumn(ref)) {
+            continue;
         }
-        // Unlocked anchors follow the move; a position that leaves the target
-        // table makes the reference dangling.
-        const auto rowAfterClamped = [&](core::EntityId rowId, bool locked) {
-            if (locked || source == nullptr || target == nullptr) {
-                return locked ? rowId : core::kInvalidId;
-            }
-            const int pos = source->rowPos(rowId) + dRow;
-            return pos >= 0 && pos < target->rowCount() ? target->rowIdAt(pos) : core::kInvalidId;
-        };
-        const auto colAfterClamped = [&](core::EntityId colId, bool locked) {
-            if (locked || source == nullptr || target == nullptr) {
-                return locked ? colId : core::kInvalidId;
-            }
-            const int pos = source->colPos(colId) + dCol;
-            return pos >= 0 && pos < target->colCount() ? target->colIdAt(pos) : core::kInvalidId;
-        };
+        ref.tableId = to.tableId;
+        if (source == nullptr || target == nullptr || fromPos < 0 || toPos < 0) {
+            ref.colId = core::kInvalidId;
+            ref.startColId = core::kInvalidId;
+            ref.endColId = core::kInvalidId;
+            continue;
+        }
+        if (ref.kind == RefSlot::Kind::ColRel) {
+            ref.colId = shifted(ref.colId);
+        } else {
+            ref.startColId = shifted(ref.startColId);
+            ref.endColId = shifted(ref.endColId);
+        }
+    }
+    return out;
+}
 
-        switch (ref.kind) {
-        case RefSlot::Kind::Cell:
-            ref.startRowId = rowAfterClamped(ref.startRowId, ref.lockStartRow);
-            ref.startColId = colAfterClamped(ref.startColId, ref.lockStartCol);
-            break;
-        case RefSlot::Kind::Range:
-            ref.startRowId = rowAfterClamped(ref.startRowId, ref.lockStartRow);
-            ref.startColId = colAfterClamped(ref.startColId, ref.lockStartCol);
-            ref.endRowId = rowAfterClamped(ref.endRowId, ref.lockEndRow);
-            ref.endColId = colAfterClamped(ref.endColId, ref.lockEndCol);
-            break;
-        case RefSlot::Kind::ColRange:
-            ref.startColId = colAfterClamped(ref.startColId, false);
-            ref.endColId = colAfterClamped(ref.endColId, false);
-            break;
-        case RefSlot::Kind::RowRange:
-            ref.startRowId = rowAfterClamped(ref.startRowId, false);
-            ref.endRowId = rowAfterClamped(ref.endRowId, false);
-            break;
-        case RefSlot::Kind::TitleCell:
-        case RefSlot::Kind::TitleRange:
-            break; // titles do not move
+FormulaIr FormulaCompiler::translated(const FormulaIr& ir, const std::function<core::EntityId(core::EntityId)>& map)
+{
+    FormulaIr out = ir;
+    for (auto& ref : out.refs) {
+        const core::EntityId table = map(ref.tableId);
+        if (table == ref.tableId) {
+            continue; // the table was not copied: the reference stays where it is
         }
+        ref.tableId = table;
+        ref.rowId = map(ref.rowId);
+        ref.colId = map(ref.colId);
+        ref.startRowId = map(ref.startRowId);
+        ref.startColId = map(ref.startColId);
+        ref.endRowId = map(ref.endRowId);
+        ref.endColId = map(ref.endColId);
     }
     return out;
 }

@@ -163,12 +163,12 @@ TEST_CASE("Inspector shows the table page for cells and a hint without a selecti
     Panels p;
     auto& inspector = *p.inspector;
 
-    // A cell selection: the format tab shows 表格 / 单元格 / 文本 / 排列 and
-    // the visible page is the table page.
+    // A cell selection: the format tab shows 表格 / 列 / 单元格 / 文本 / 排列
+    // and the visible page is the table page.
     inspector.setSelection(p.cellSelection(1, 0));
     auto* stack = inspector.findChild<QStackedWidget*>("formatStack");
     REQUIRE(stack != nullptr);
-    REQUIRE(stack->count() == 4);
+    REQUIRE(stack->count() == 5);
     auto* tableName = inspector.findChild<QLineEdit*>("tableNameEdit");
     REQUIRE(tableName != nullptr);
     REQUIRE(visibleFormatPage(inspector)->isAncestorOf(tableName));
@@ -188,6 +188,61 @@ TEST_CASE("Inspector shows the table page for cells and a hint without a selecti
     REQUIRE(tabs->widget(2)->isAncestorOf(docTitle));
     tabs->setCurrentIndex(2);
     REQUIRE(docTitle->isVisible());
+}
+
+TEST_CASE("The 列 page of the inspector shows the formula of the selected column", "[panels][inspector]")
+{
+    Panels p;
+    auto& inspector = *p.inspector;
+    ousia::core::Table& grid = p.table();
+    const ousia::core::ColumnKey column{grid.id(), grid.colIdAt(1)};
+
+    inspector.setSelection(p.cellSelection(1, 1));
+    openSubTab(inspector, "列");
+    auto* label = inspector.findChild<QLabel*>("columnFormulaLabel");
+    auto* text = inspector.findChild<QPlainTextEdit*>("columnFormulaText");
+    auto* edit = inspector.findChild<QPushButton*>("columnFormulaEditButton");
+    auto* clear = inspector.findChild<QPushButton*>("columnFormulaClearButton");
+    REQUIRE(label != nullptr);
+    REQUIRE(text != nullptr);
+    REQUIRE(edit != nullptr);
+    REQUIRE(clear != nullptr);
+    REQUIRE(visibleFormatPage(inspector)->isAncestorOf(text));
+
+    // A data column says so; there is nothing to clear.
+    std::string expected = "列 B";
+    if (!grid.columnTitle(1).empty()) {
+        expected += "（" + grid.columnTitle(1) + "）";
+    }
+    CHECK(label->text().toStdString() == expected);
+    CHECK(text->toPlainText() == QString::fromUtf8("（普通数据列，没有列公式）"));
+    CHECK_FALSE(clear->isEnabled());
+
+    // The column gets a formula: the page shows it as it reads, and offers to
+    // take it away.
+    REQUIRE(p.session->execute(std::make_unique<ousia::app::SetColumnFormulaCommand>(column, "A * 2")));
+    CHECK(text->toPlainText() == QString::fromUtf8("=A * 2"));
+    CHECK(clear->isEnabled());
+
+    // "编辑列公式…" hands the column to the formula editor of the canvas.
+    ousia::core::EntityId requestedTable = ousia::core::kInvalidId;
+    int requestedColumn = -1;
+    QObject::connect(&inspector, &ousia::ui::InspectorView::columnFormulaRequested, &inspector,
+        [&](ousia::core::EntityId tableId, int col) {
+            requestedTable = tableId;
+            requestedColumn = col;
+        });
+    edit->click();
+    CHECK(requestedTable == grid.id());
+    CHECK(requestedColumn == 1);
+
+    // "清除列公式" makes it a data column again, as one undo step.
+    clear->click();
+    CHECK_FALSE(grid.cols[1].isFormula());
+    CHECK(text->toPlainText() == QString::fromUtf8("（普通数据列，没有列公式）"));
+    REQUIRE(p.session->undo());
+    CHECK(grid.cols[1].isFormula());
+    CHECK(grid.valueAt(1, 1).number() == Catch::Approx(0.0)); // an empty A2, times two
 }
 
 TEST_CASE("Changing 标题行 runs a command that undo restores", "[panels][inspector]")
@@ -375,7 +430,7 @@ TEST_CASE("Script library: a new module is saved and the test pad evaluates it",
     REQUIRE(result->text().contains("42"));
 }
 
-TEST_CASE("Script library: the dependents list names the formula cells that call the module", "[panels][script-library]")
+TEST_CASE("Script library: the dependents list names the formula columns that call the module", "[panels][script-library]")
 {
     Panels p;
     auto& library = *p.library;
@@ -387,11 +442,9 @@ TEST_CASE("Script library: the dependents list names the formula cells that call
     code->setPlainText("export function twice(x) {\n  return x * 2;\n}");
     click(library, "saveButton");
 
-    // A formula that calls the module.
-    const ousia::core::CellKey key{grid.id(), grid.rowIdAt(1), grid.colIdAt(1)};
-    std::vector<std::pair<ousia::core::CellKey, std::string>> formulas;
-    formulas.emplace_back(key, "twice(A2)");
-    REQUIRE(p.session->execute(std::make_unique<ousia::app::SetFormulasCommand>(std::move(formulas))));
+    // A column whose formula calls the module.
+    const ousia::core::ColumnKey column{grid.id(), grid.colIdAt(1)};
+    REQUIRE(p.session->execute(std::make_unique<ousia::app::SetColumnFormulaCommand>(column, "twice(A2)")));
 
     auto* dependents = library.findChild<QListWidget*>("dependentsList");
     REQUIRE(dependents != nullptr);
@@ -399,20 +452,22 @@ TEST_CASE("Script library: the dependents list names the formula cells that call
     QString items;
     for (int i = 0; i < dependents->count(); ++i) {
         items += dependents->item(i)->text() + "\n";
-        if (dependents->item(i)->text().contains("B2")) {
+        if (dependents->item(i)->text().contains(QString::fromUtf8(" 列 B")) && dependents->item(i)->text().contains("twice")) {
             found = true;
         }
     }
     INFO("dependents list: " << items.toStdString());
     REQUIRE(found);
-    bool rightCell = false;
+    // The entry knows the column it names, and the row a double click goes to.
+    bool rightColumn = false;
     for (int i = 0; i < dependents->count(); ++i) {
-        if (dependents->item(i)->text().contains("B2")
-            && dependents->item(i)->data(Qt::UserRole).toLongLong() == static_cast<qint64>(grid.id())) {
-            rightCell = true;
+        if (dependents->item(i)->data(Qt::UserRole).toLongLong() == static_cast<qint64>(grid.id())
+            && dependents->item(i)->data(Qt::UserRole + 2).toInt() == 1
+            && dependents->item(i)->data(Qt::UserRole + 1).toInt() == grid.firstBodyRow()) {
+            rightColumn = true;
         }
     }
-    REQUIRE(rightCell);
+    REQUIRE(rightColumn);
 }
 
 TEST_CASE("Script library: a module with a syntax error raises a message on save", "[panels][script-library]")

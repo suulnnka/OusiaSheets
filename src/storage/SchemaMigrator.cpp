@@ -13,9 +13,12 @@ namespace ousia::storage {
 
 namespace {
 
-// The complete schema DDL of version 1 (doc 03 section 4), verbatim: every
-// CHECK constraint, default and index is part of the file format.
-constexpr std::string_view kV1Ddl = R"SQL(
+// The schema DDL (doc 03 section 4), verbatim: every CHECK constraint,
+// default and index is part of the file format. The two versions differ only
+// in where a formula lives: version 1 kept it on the cell, version 2 — the
+// current one — on the column, with the cell holding nothing but the cached
+// result of a formula column's data row.
+constexpr std::string_view kSharedDdlHead = R"SQL(
 CREATE TABLE document_meta (
     key         TEXT PRIMARY KEY NOT NULL,
     value       TEXT NOT NULL
@@ -98,7 +101,9 @@ CREATE TABLE table_rows (
 );
 
 CREATE INDEX idx_table_rows_order ON table_rows(table_id, order_key);
+)SQL";
 
+constexpr std::string_view kV1ColumnsAndCells = R"SQL(
 CREATE TABLE table_cols (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id         INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
@@ -137,7 +142,56 @@ CREATE TABLE cells (
 ) WITHOUT ROWID;
 
 CREATE INDEX idx_cells_formula ON cells(table_id) WHERE value_type = 6;
+)SQL";
 
+constexpr std::string_view kV2ColumnsAndCells = R"SQL(
+CREATE TABLE table_cols (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_id         INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
+    order_key        INTEGER NOT NULL,
+    width            REAL    NOT NULL DEFAULT 108.0,
+    hidden           INTEGER NOT NULL DEFAULT 0,
+    default_style_id INTEGER REFERENCES cell_styles(id) ON DELETE SET NULL,
+
+    -- 列级公式定义与结构化引用 IR（不允许单格公式；NULL 表示普通数据列，非 NULL 表示公式列）
+    formula_source   TEXT,            -- 人类可读列公式文本，如 '= (余额$1 ?? 0) + 收入 - 支出'
+    formula_ir_json  TEXT             -- 列级结构化引用绑定（保存目标 table_id/row_id/col_id 与 row_delta）
+);
+
+CREATE INDEX idx_table_cols_order ON table_cols(table_id, order_key);
+-- 便于快速扫描公式列以重建内存 DAG
+CREATE INDEX idx_table_cols_formula ON table_cols(table_id) WHERE formula_source IS NOT NULL;
+
+-- value_type / cached_type 枚举:
+--   0 = Empty, 1 = Number, 2 = String, 3 = Boolean,
+--   4 = DateTime(ms), 5 = Duration(ms), 6 = Computed(公式列数据行缓存), 7 = Error, 8 = JsonObject/Array
+-- 说明: 单元格本身不持有公式定义；公式列的数据行仅在此表缓存求值结果（cached_* / error_*）及可选样式覆盖
+CREATE TABLE cells (
+    table_id        INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
+    row_id          INTEGER NOT NULL REFERENCES table_rows(id)    ON DELETE CASCADE,
+    col_id          INTEGER NOT NULL REFERENCES table_cols(id)    ON DELETE CASCADE,
+
+    value_type      INTEGER NOT NULL DEFAULT 0,
+    num_value       REAL,             -- Number / Boolean(0/1) / DateTime / Duration
+    raw_text        TEXT,             -- String 原文或用户原始输入文本
+
+    -- 公式列求值结果缓存（打开文档即可立即秒开渲染，无需等待全量重算）
+    cached_type     INTEGER NOT NULL DEFAULT 0,
+    cached_num      REAL,
+    cached_text     TEXT,
+    error_code      INTEGER NOT NULL DEFAULT 0,
+    error_message   TEXT,
+
+    style_id        INTEGER REFERENCES cell_styles(id)  ON DELETE SET NULL,
+    format_id       INTEGER REFERENCES cell_formats(id) ON DELETE SET NULL,
+    control_json    TEXT,             -- 单元格级特殊控件覆写（如弹窗当前选项列表）
+    updated_at      INTEGER NOT NULL DEFAULT 0,
+
+    PRIMARY KEY (table_id, row_id, col_id)
+) WITHOUT ROWID;
+)SQL";
+
+constexpr std::string_view kSharedDdlTail = R"SQL(
 CREATE TABLE merged_ranges (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id     INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
@@ -152,9 +206,9 @@ CREATE INDEX idx_merged_ranges_table ON merged_ranges(table_id);
 CREATE TABLE conditional_rules (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id    INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
-    scope_json  TEXT    NOT NULL,
+    scope_json  TEXT    NOT NULL,     -- 作用的行列/区域 ID 列表
     priority    INTEGER NOT NULL DEFAULT 0,
-    rule_kind   TEXT    NOT NULL,
+    rule_kind   TEXT    NOT NULL,     -- 'gt'|'lt'|'between'|'contains'|'js_expr'
     rule_expr   TEXT    NOT NULL,
     style_id    INTEGER NOT NULL REFERENCES cell_styles(id) ON DELETE RESTRICT,
     enabled     INTEGER NOT NULL DEFAULT 1
@@ -212,8 +266,12 @@ CREATE TABLE media_assets (
 ) WITHOUT ROWID;
 )SQL";
 
-// External SQL interop view (doc 03 section 6), verbatim.
-constexpr std::string_view kCellsReadableView = R"SQL(
+const std::string kV1Ddl = std::string(kSharedDdlHead) + std::string(kV1ColumnsAndCells) + std::string(kSharedDdlTail);
+const std::string kV2Ddl = std::string(kSharedDdlHead) + std::string(kV2ColumnsAndCells) + std::string(kSharedDdlTail);
+
+// External SQL interop view (doc 03 section 6). Version 2 names the column
+// the formula of a cell belongs to instead of the formula of the cell.
+constexpr std::string_view kV1CellsReadableView = R"SQL(
 CREATE VIEW v_cells_readable AS
 SELECT
     s.name                              AS sheet_name,
@@ -230,6 +288,28 @@ JOIN sheets s          ON s.id        = co.sheet_id
 JOIN table_rows r      ON r.id        = ce.row_id
 JOIN table_cols c      ON c.id        = ce.col_id;
 )SQL";
+
+constexpr std::string_view kV2CellsReadableView = R"SQL(
+CREATE VIEW v_cells_readable AS
+SELECT
+    s.name                              AS sheet_name,
+    co.name                             AS table_name,
+    r.order_key                         AS row_order,
+    c.order_key                         AS col_order,
+    ce.value_type,
+    COALESCE(ce.cached_text, ce.raw_text, CAST(ce.cached_num AS TEXT), CAST(ce.num_value AS TEXT)) AS display_value,
+    c.formula_source                    AS col_formula_source
+FROM cells ce
+JOIN tables t          ON t.object_id = ce.table_id
+JOIN canvas_objects co ON co.id       = t.object_id
+JOIN sheets s          ON s.id        = co.sheet_id
+JOIN table_rows r      ON r.id        = ce.row_id
+JOIN table_cols c      ON c.id        = ce.col_id;
+)SQL";
+
+// Meta key the v1 -> v2 migration writes when it turned single-cell formulas
+// into values, so that the application can tell the user once.
+constexpr std::string_view kConvertedFormulasMeta = "migrated_cell_formulas";
 
 void appendLog(std::string* log, const std::string& line)
 {
@@ -327,12 +407,64 @@ core::Status migrateV0ToV1(SqliteConnection& db)
         return status;
     }
     if (metaTables == 0) {
-        if (const core::Status status = db.exec(std::string(kV1Ddl)); !status.ok) {
+        if (const core::Status status = db.exec(kV1Ddl); !status.ok) {
             return status;
         }
-        if (const core::Status status = db.exec(std::string(kCellsReadableView)); !status.ok) {
+        if (const core::Status status = db.exec(std::string(kV1CellsReadableView)); !status.ok) {
             return status;
         }
+    }
+    return core::Status::success();
+}
+
+// v1 -> v2: the formula moves from the cell to the column (doc 04 section
+// 2.1). A column formula is one formula for a whole column, so the single-cell
+// formulas of version 1 have no equivalent: each keeps the result it last
+// computed, as a literal value, and the user may give the column a formula of
+// its own. How many there were is noted in document_meta for the application
+// to report; the untouched original stays in the "<path>.bak" backup that
+// prepare() made.
+core::Status migrateV1ToV2(SqliteConnection& db)
+{
+    std::int64_t formulas = 0;
+    if (const core::Status status = readPragma(db, "SELECT count(*) FROM cells WHERE value_type = 6", formulas);
+        !status.ok) {
+        return status;
+    }
+    // The view and the old index name the columns that are about to go.
+    if (const core::Status status = db.exec(
+        "DROP VIEW IF EXISTS v_cells_readable;"
+        "DROP INDEX IF EXISTS idx_cells_formula;"
+        "ALTER TABLE table_cols ADD COLUMN formula_source TEXT;"
+        "ALTER TABLE table_cols ADD COLUMN formula_ir_json TEXT;"
+        "CREATE INDEX idx_table_cols_formula ON table_cols(table_id) WHERE formula_source IS NOT NULL;"
+        "UPDATE cells SET"
+        " value_type  = cached_type,"
+        " num_value   = cached_num,"
+        " raw_text    = CASE WHEN cached_type IN (2, 8) THEN cached_text ELSE NULL END,"
+        " cached_type = 0, cached_num = NULL, cached_text = NULL"
+        " WHERE value_type = 6;"
+        "ALTER TABLE cells DROP COLUMN formula_source;"
+        "ALTER TABLE cells DROP COLUMN formula_ir_json;");
+        !status.ok) {
+        return status;
+    }
+    if (const core::Status status = db.exec(std::string(kV2CellsReadableView)); !status.ok) {
+        return status;
+    }
+    if (formulas == 0) {
+        return core::Status::success();
+    }
+    static constexpr const char* kNote = "INSERT INTO document_meta(key, value) VALUES(?1, ?2)";
+    std::string error;
+    Statement stmt = db.prepare(kNote, &error);
+    if (!stmt.isValid()) {
+        return core::Status::failure(kNote, error);
+    }
+    stmt.bind(1, std::string(kConvertedFormulasMeta));
+    stmt.bind(2, std::to_string(formulas));
+    if (!stmt.step(&error) && !error.empty()) {
+        return core::Status::failure(kNote, error);
     }
     return core::Status::success();
 }
@@ -341,6 +473,7 @@ const std::vector<SchemaMigrator::MigrationStep>& defaultSteps()
 {
     static const std::vector<SchemaMigrator::MigrationStep> kSteps = {
         {0, 1, "migrate_v0_to_v1", &migrateV0ToV1},
+        {1, 2, "migrate_v1_to_v2", &migrateV1ToV2},
     };
     return kSteps;
 }
@@ -376,10 +509,10 @@ core::Status SchemaMigrator::initialize(SqliteConnection& db)
     if (const core::Status status = db.exec("PRAGMA encoding = 'UTF-8'"); !status.ok) {
         return status;
     }
-    if (const core::Status status = db.exec(std::string(kV1Ddl)); !status.ok) {
+    if (const core::Status status = db.exec(kV2Ddl); !status.ok) {
         return status;
     }
-    if (const core::Status status = db.exec(std::string(kCellsReadableView)); !status.ok) {
+    if (const core::Status status = db.exec(std::string(kV2CellsReadableView)); !status.ok) {
         return status;
     }
     if (const core::Status status = db.exec("PRAGMA application_id = 0x4F534854"); !status.ok) {

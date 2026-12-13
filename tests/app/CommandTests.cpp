@@ -5,8 +5,10 @@
 
 #include <catch2/catch_all.hpp>
 
+#include "app/RecalcCoordinator.h"
 #include "app/RowSort.h"
 #include "app/commands/Commands.h"
+#include "app/commands/ObjectCopy.h"
 
 #include "core/model/CanvasObject.h"
 #include "core/model/Chart.h"
@@ -96,14 +98,13 @@ std::string fingerprint(const core::DocumentModel& model)
                     std::sort(colIds.begin(), colIds.end());
                     for (const core::EntityId colId : colIds) {
                         const core::Cell& cell = row.cells.at(colId);
-                        out << "    cell:" << colId << ":" << valueText(cell.value) << ":" << valueText(cell.cached)
-                            << ":" << cell.formula << ":" << cell.formulaIr << ":" << cell.styleId << ":"
+                        out << "    cell:" << colId << ":" << valueText(cell.value) << ":" << cell.styleId << ":"
                             << cell.formatId << ":" << cell.controlJson << "\n";
                     }
                 }
                 for (const core::Table::Column& column : table->cols) {
                     out << "  col:" << column.id << ":" << column.width << ":" << column.hidden << ":"
-                        << column.styleId << "\n";
+                        << column.styleId << ":" << column.formulaSource << ":" << column.formulaIr << "\n";
                 }
                 std::vector<std::tuple<core::EntityId, core::EntityId, core::EntityId, core::EntityId>> ranges;
                 ranges.reserve(table->mergedRanges.size());
@@ -154,14 +155,30 @@ core::CellKey keyOf(const core::Table& table, int rowPos, int colPos)
     return {table.id(), table.rowIdAt(rowPos), table.colIdAt(colPos)};
 }
 
+// The coordinator's listener of these tests: nothing is announced anywhere.
+struct QuietListener : app::RecalcCoordinator::Listener {
+    void recalculationDeferred(bool) override {}
+    void sliceFinished(const formula::RecalcReport&) override {}
+    void scriptErrors(const std::vector<std::string>&) override {}
+};
+
 struct Fixture {
     core::DocumentModel model;
     core::DocumentChangeEventCollector collector;
     formula::FormulaEngine engine{model};
     storage::SqliteDocumentRepository repository; // closed: commands must not touch it
     app::CommandContext context{model, engine, repository, collector.events};
+    // What the session runs after every unit of work: the events of the last
+    // commands bring the formula graph up to date and recompute.
+    app::RecalcCoordinator coordinator{model, engine, quietListener()};
     core::EntityId sheetId;
     core::EntityId tableId;
+
+    static app::RecalcCoordinator::Listener& quietListener()
+    {
+        static const QuietListener listener;
+        return const_cast<QuietListener&>(listener);
+    }
 
     Fixture(int rows = 6, int cols = 4)
     {
@@ -171,12 +188,33 @@ struct Fixture {
         sheetId = model.sheets().front().id;
         tableId = model.addTable(sheetId, "数据", 100.0, 100.0, rows, cols).id();
         collector.events.clear();
+        coordinator.documentReplaced();
     }
 
     core::Table& table() { return *model.tableById(tableId); }
 
     core::CellKey key(int rowPos, int colPos) const { return keyOf(*model.tableById(tableId), rowPos, colPos); }
+
+    // Hands the events since the last call to the coordinator, as the session
+    // does when a unit of work is through.
+    formula::RecalcReport settle()
+    {
+        const formula::RecalcReport report = coordinator.process(collector.events);
+        collector.events.clear();
+        return report;
+    }
 };
+
+// Writes a value into a cell the way the model does — reported, so that what
+// reads it is recomputed — and lets the coordinator do its work.
+void editCell(Fixture& fx, core::Table& table, int rowPos, int colPos, core::CellValue value)
+{
+    const core::EntityId rowId = table.rowIdAt(rowPos);
+    const core::EntityId colId = table.colIdAt(colPos);
+    fx.model.cellAt(table.id(), rowId, colId).value = std::move(value);
+    fx.model.noteCell(table.id(), rowId, colId);
+    fx.settle();
+}
 
 // On a mismatch the two fingerprints are dumped to /tmp for diffing.
 bool sameFingerprint(const char* tag, const std::string& got, const std::string& want)
@@ -206,16 +244,18 @@ void checkRoundTrip(app::ICommand& command, Fixture& fx, const std::string& befo
     CHECK(sameFingerprint("redo", fingerprint(fx.model), afterFirst));
 }
 
-// Installs "=A2*2" into *table* at (rowPos, colPos) and recalculates.
-core::CellKey installFormula(Fixture& fx, core::Table& table, int rowPos, int colPos)
+// Gives column *colPos* of *table* its formula through the command and lets
+// the coordinator compute the column.
+core::ColumnKey installFormula(Fixture& fx, core::Table& table, int colPos, const char* source = "A2 * 2")
 {
-    const core::CellKey formulaKey = keyOf(table, rowPos, colPos);
-    app::SetFormulasCommand command({{formulaKey, "=A2*2"}});
+    const core::ColumnKey column{table.id(), table.colIdAt(colPos)};
+    app::SetColumnFormulaCommand command(column, source);
     std::string error;
+    INFO(error);
     REQUIRE(command.execute(fx.context, error));
-    const formula::RecalcReport report = fx.engine.recalc(std::vector<core::CellKey>{formulaKey});
-    CHECK(report.evaluated == 1);
-    return formulaKey;
+    const formula::RecalcReport report = fx.settle();
+    CHECK(report.evaluated == table.bodyRowCount());
+    return column;
 }
 
 } // namespace
@@ -287,122 +327,173 @@ TEST_CASE("EditCellsCommand refuses unknown cells with an error and no change", 
     CHECK_FALSE(bad.label().empty());
 }
 
-TEST_CASE("Typing a literal over a formula removes the formula from the engine", "[app][commands][cells]")
+TEST_CASE("EditCellsCommand cannot write what a column formula computes", "[app][commands][cells]")
 {
     Fixture fx;
-    fx.model.cellAt(fx.tableId, fx.key(1, 0).rowId, fx.key(1, 0).colId).value = core::CellValue::number(21.0);
-    const core::CellKey formulaKey = fx.key(0, 2); // C1
-    app::SetFormulasCommand formula({{formulaKey, "=A2*2"}});
-    std::string error;
-    REQUIRE(formula.execute(fx.context, error));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 1);
-    CHECK(fx.table().valueAt(0, 2).number() == Catch::Approx(42.0));
+    editCell(fx, fx.table(), 1, 0, core::CellValue::number(21.0));
+    const core::ColumnKey column = installFormula(fx, fx.table(), 2);
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
+    CHECK(fx.table().isComputed(1, 2));
+    CHECK_FALSE(fx.table().isComputed(0, 2)); // the header row of the column is an ordinary cell
 
-    app::EditCellsCommand literal({{formulaKey, core::CellValue::number(7.0)}});
-    REQUIRE(literal.execute(fx.context, error));
-    const core::Cell* cell = fx.table().cell(formulaKey.rowId, formulaKey.colId);
-    REQUIRE(cell != nullptr);
-    CHECK_FALSE(cell->isFormula());
-    CHECK(cell->formula.empty());
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 0); // unregistered
-
-    literal.undo(fx.context);
-    cell = fx.table().cell(formulaKey.rowId, formulaKey.colId);
-    REQUIRE(cell != nullptr);
-    CHECK(cell->isFormula());
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 1); // registered again
-    CHECK(fx.table().valueAt(0, 2).number() == Catch::Approx(42.0));
-}
-
-TEST_CASE("SetFormulasCommand installs formulas and strips the leading =", "[app][commands][formulas]")
-{
-    Fixture fx;
+    // Typing over a result is refused: the formula of the column is what to edit.
     const std::string before = fingerprint(fx.model);
-    const core::CellKey key = fx.key(1, 1);
-
+    app::EditCellsCommand typed({{fx.key(1, 2), core::CellValue::number(7.0)}});
     std::string error;
-    app::SetFormulasCommand command({{key, " = A2 * 2 "}});
-    REQUIRE(command.execute(fx.context, error));
-    const core::Cell* cell = fx.table().cell(key.rowId, key.colId);
-    REQUIRE(cell != nullptr);
-    CHECK(cell->isFormula());
-    CHECK(cell->formula == "A2 * 2");
-    CHECK_FALSE(cell->formulaIr.empty());
-    CHECK(command.label() == "输入公式 B2");
-
-    const std::string afterFirst = fingerprint(fx.model);
-    checkRoundTrip(command, fx, before, afterFirst);
-
-    app::SetFormulasCommand many({{fx.key(1, 1), "A2"}, {fx.key(2, 1), "B3"}});
-    CHECK(many.label() == "输入公式");
-}
-
-TEST_CASE("SetFormulasCommand refuses broken sources unless they are allowed", "[app][commands][formulas]")
-{
-    Fixture fx;
-    const std::string before = fingerprint(fx.model);
-
-    app::SetFormulasCommand strict({{fx.key(1, 1), R"(="abc)"}}); // unterminated string literal
-    std::string error;
-    CHECK_FALSE(strict.execute(fx.context, error));
+    CHECK_FALSE(typed.execute(fx.context, error));
     CHECK_FALSE(error.empty());
-    CHECK(fingerprint(fx.model) == before); // the whole command refused, nothing stored
+    CHECK(fingerprint(fx.model) == before);
 
-    app::SetFormulasCommand repairable({{fx.key(1, 1), R"(="abc)"}}, true); // unterminated string literal
+    // In a mixed edit the computed cells are left out and the others are written.
+    app::EditCellsCommand mixed({{fx.key(1, 2), core::CellValue::number(7.0)}, {fx.key(1, 3), core::CellValue::number(8.0)}});
+    REQUIRE(mixed.execute(fx.context, error));
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
+    CHECK(fx.table().valueAt(1, 3).number() == Catch::Approx(8.0));
+    fx.settle();
+
+    // The header row takes a title like any cell, and the column keeps its formula.
+    app::EditCellsCommand title({{fx.key(0, 2), core::CellValue::text("合计")}});
+    REQUIRE(title.execute(fx.context, error));
+    fx.settle();
+    CHECK(fx.table().valueAt(0, 2).text() == "合计");
+    CHECK(fx.table().columnTitle(2) == "合计");
+    CHECK(fx.table().cols[2].isFormula());
+    (void)column;
+}
+TEST_CASE("SetColumnFormulaCommand gives a column its formula and strips the leading '='", "[app][commands][formulas]")
+{
+    Fixture fx;
+    editCell(fx, fx.table(), 1, 0, core::CellValue::number(21.0));
+    // The column holds typed data: the formula replaces it, and undo brings it back.
+    editCell(fx, fx.table(), 2, 2, core::CellValue::number(5.0));
+    const std::string withData = fingerprint(fx.model);
+    const core::ColumnKey column{fx.tableId, fx.table().colIdAt(2)};
+
+    std::string error;
+    app::SetColumnFormulaCommand command(column, " = A2 * 2 ");
+    REQUIRE(command.execute(fx.context, error));
+    CHECK(command.label() == "编辑列公式 C");
+    const core::Table::Column& edited = fx.table().cols[2];
+    CHECK(edited.isFormula());
+    CHECK(edited.formulaSource == "A2 * 2");
+    CHECK_FALSE(edited.formulaIr.empty());
+    CHECK(fx.table().valueAt(2, 2).isEmpty()); // what was typed there gave way
+    // Every data row of the column is computed, the header row is not.
+    const formula::RecalcReport report = fx.settle();
+    CHECK(report.evaluated == 5);
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
+    CHECK(fx.table().valueAt(5, 2).number() == Catch::Approx(42.0));
+    CHECK(fx.table().valueAt(0, 2).isEmpty());
+    const std::string afterFirst = fingerprint(fx.model);
+
+    // Undo: a data column again, with what it held; redo: the formula and its results.
+    command.undo(fx.context);
+    CHECK(sameFingerprint("undo column formula", fingerprint(fx.model), withData));
+    REQUIRE(command.execute(fx.context, error));
+    fx.settle();
+    CHECK(sameFingerprint("redo column formula", fingerprint(fx.model), afterFirst));
+
+    // A column that does not exist refuses.
+    app::SetColumnFormulaCommand unknown(core::ColumnKey{fx.tableId, 424242}, "1");
+    CHECK_FALSE(unknown.execute(fx.context, error));
+    CHECK_FALSE(error.empty());
+    CHECK(fingerprint(fx.model) == afterFirst);
+}
+TEST_CASE("SetColumnFormulaCommand refuses broken sources unless they are allowed", "[app][commands][formulas]")
+{
+    Fixture fx;
+    const std::string before = fingerprint(fx.model);
+    const core::ColumnKey column{fx.tableId, fx.table().colIdAt(2)};
+    std::string error;
+
+    // A lexical error, and JavaScript that does not parse.
+    for (const char* broken : {"\"abc", "(A2 +", "SUM("}) {
+        app::SetColumnFormulaCommand strict(column, broken);
+        INFO(broken);
+        CHECK_FALSE(strict.execute(fx.context, error));
+        CHECK_FALSE(error.empty());
+        CHECK(fingerprint(fx.model) == before); // the whole command refused, nothing stored
+    }
+
+    // Allowed, it is stored so that the user can repair it in place; nothing
+    // compiled, and the data rows show #SYNTAX! with the reason.
+    app::SetColumnFormulaCommand repairable(column, "\"abc", true);
     REQUIRE(repairable.execute(fx.context, error));
-    const core::Cell* cell = fx.table().cell(fx.key(1, 1).rowId, fx.key(1, 1).colId);
-    REQUIRE(cell != nullptr);
-    CHECK(cell->isFormula());
-    CHECK(cell->formulaIr.empty()); // nothing compiled: the cell shows #SYNTAX!
-    REQUIRE(cell->cached.isError());
-    CHECK(cell->cached.errorCode() == core::ErrorCode::Syntax);
-    CHECK(repairable.label() == "输入公式 B2");
+    const core::Table::Column& edited = fx.table().cols[2];
+    CHECK(edited.isFormula());
+    CHECK(edited.formulaIr.empty());
+    CHECK(repairable.label() == "编辑列公式 C");
+    fx.settle();
+    REQUIRE(fx.table().valueAt(1, 2).isError());
+    CHECK(fx.table().valueAt(1, 2).errorCode() == core::ErrorCode::Syntax);
+    REQUIRE(fx.table().valueAt(5, 2).isError());
 
     const std::string afterFirst = fingerprint(fx.model);
     repairable.undo(fx.context);
     CHECK(fingerprint(fx.model) == before);
     REQUIRE(repairable.execute(fx.context, error));
+    fx.settle();
     CHECK(fingerprint(fx.model) == afterFirst);
 }
-
-TEST_CASE("SetFormulasCommand turns an empty source into an empty literal cell", "[app][commands][formulas]")
+TEST_CASE("Undoing a cleared column formula recomputes the columns that read it", "[app][commands][formulas]")
 {
     Fixture fx;
-    const core::CellKey key = fx.key(1, 1);
-    std::string error;
-    app::SetFormulasCommand formula({{key, "=A2*2"}});
-    REQUIRE(formula.execute(fx.context, error));
+    editCell(fx, fx.table(), 1, 0, core::CellValue::number(21.0));
+    editCell(fx, fx.table(), 1, 1, core::CellValue::number(4.0));
+    installFormula(fx, fx.table(), 2, "A2 + B2"); // 25 in every data row
+    installFormula(fx, fx.table(), 3, "C2 * 2"); // 50
+    REQUIRE(fx.table().valueAt(1, 3).number() == Catch::Approx(50.0));
 
-    app::SetFormulasCommand clear({{key, "="}});
+    // The formula goes: what is left is a data column, and a value put there
+    // is what the other column reads.
+    std::string error;
+    app::SetColumnFormulaCommand clear(core::ColumnKey{fx.tableId, fx.table().colIdAt(2)}, "");
     REQUIRE(clear.execute(fx.context, error));
-    const core::Cell* cell = fx.table().cell(key.rowId, key.colId);
-    CHECK((cell == nullptr || (!cell->isFormula() && cell->value.isEmpty()))); // pruned or blank
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{key}).evaluated == 0);
+    fx.settle();
+    editCell(fx, fx.table(), 1, 2, core::CellValue::number(3.0));
+    CHECK(fx.table().valueAt(1, 3).number() == Catch::Approx(6.0));
+
+    // Undo puts the formula and what it computed back. That is the same value
+    // the column showed before the edit — so the reader has to be told.
+    clear.undo(fx.context);
+    fx.settle();
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(25.0));
+    CHECK(fx.table().valueAt(1, 3).number() == Catch::Approx(50.0));
+}
+
+TEST_CASE("SetColumnFormulaCommand turns an empty source into a data column again", "[app][commands][formulas]")
+{
+    Fixture fx;
+    editCell(fx, fx.table(), 1, 0, core::CellValue::number(21.0));
+    const core::ColumnKey column{fx.tableId, fx.table().colIdAt(2)};
+    app::SetColumnFormulaCommand formula(column, "=A2*2");
+    std::string error;
+    REQUIRE(formula.execute(fx.context, error));
+    fx.settle();
+    REQUIRE(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
+
+    app::SetColumnFormulaCommand clear(column, "");
+    REQUIRE(clear.execute(fx.context, error));
+    CHECK(clear.label() == "清除列公式 C");
+    CHECK_FALSE(fx.table().cols[2].isFormula());
+    // What the column computed is not data the user typed: it is gone.
+    for (int row = 1; row < fx.table().rowCount(); ++row) {
+        CHECK(fx.table().valueAt(row, 2).isEmpty());
+    }
+    CHECK(fx.settle().evaluated == 0); // nothing computes it any more
 
     clear.undo(fx.context);
-    cell = fx.table().cell(key.rowId, key.colId);
-    REQUIRE(cell != nullptr);
-    CHECK(cell->isFormula()); // the formula the clear replaced is back
-    CHECK_FALSE(clear.label().empty());
-}
+    CHECK(fx.table().cols[2].isFormula()); // the formula the clear took away is back
+    CHECK(fx.table().cols[2].formulaSource == "A2*2");
+    fx.settle();
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
 
-TEST_CASE("SetFormulasCommand folds edits of one cell", "[app][commands][formulas]")
-{
-    Fixture fx;
-    const core::CellKey key = fx.key(1, 1);
-    std::string error;
-    app::SetFormulasCommand first({{key, "=A2"}});
-    REQUIRE(first.execute(fx.context, error));
-    app::SetFormulasCommand second({{key, "=B3"}});
-    REQUIRE(second.execute(fx.context, error));
-    CHECK(second.mergeId() == first.mergeId());
-    REQUIRE(first.tryMerge(second));
-    first.undo(fx.context);
-    CHECK((fx.table().cell(key.rowId, key.colId) == nullptr)); // back to the untouched cell
-    REQUIRE(first.execute(fx.context, error));
-    CHECK(fx.table().cell(key.rowId, key.colId)->formula == "B3");
+    // Clearing a column that has no formula changes nothing.
+    const std::string unchanged = fingerprint(fx.model);
+    app::SetColumnFormulaCommand none(core::ColumnKey{fx.tableId, fx.table().colIdAt(3)}, "");
+    REQUIRE(none.execute(fx.context, error));
+    CHECK(fingerprint(fx.model) == unchanged);
 }
-
 TEST_CASE("SetCellStylesCommand sets style and format, -1 keeps a property", "[app][commands][styles]")
 {
     Fixture fx;
@@ -551,27 +642,40 @@ TEST_CASE("InsertRowsCommand and InsertColumnsCommand reuse their ids on redo", 
     CHECK(fingerprint(fx.model) == afterCols);
 }
 
-TEST_CASE("A formula reading another row survives inserting rows", "[app][commands][structure][formulas]")
+TEST_CASE("A column formula naming a cell follows it across inserted rows", "[app][commands][structure][formulas]")
 {
     Fixture fx;
-    fx.model.cellAt(fx.tableId, fx.key(1, 0).rowId, fx.key(1, 0).colId).value = core::CellValue::number(21.0);
-    const core::CellKey formulaKey = installFormula(fx, fx.table(), 0, 2);
-    CHECK(fx.table().valueAt(0, 2).number() == Catch::Approx(42.0));
+    editCell(fx, fx.table(), 1, 0, core::CellValue::number(21.0));
+    const core::EntityId namedRow = fx.key(1, 0).rowId;
+    const core::ColumnKey column = installFormula(fx, fx.table(), 2);
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
 
     app::InsertRowsCommand insert(fx.tableId, 0, 2);
     std::string error;
     REQUIRE(insert.execute(fx.context, error));
-    // The formula moved down with its row and still reads the same row id.
-    CHECK(fx.table().rowPos(formulaKey.rowId) == 2);
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 1);
-    CHECK(fx.table().valueAt(2, 2).number() == Catch::Approx(42.0));
+    // The cell named moved down with its row and the formula follows it; the
+    // new rows are computed like the others.
+    CHECK(fx.table().rowPos(namedRow) == 3);
+    const formula::RecalcReport report = fx.settle();
+    // The rows were inserted inside the header band, which is a count: the
+    // first new row is the header now and the old header row a data row. It
+    // and the second new row are the rows the column had not computed.
+    CHECK(report.evaluated == 2);
+    CHECK(fx.table().rowCount() == 8);
+    for (int row = 1; row < 8; ++row) {
+        CHECK(fx.table().valueAt(row, 2).number() == Catch::Approx(42.0));
+    }
+    CHECK(fx.table().isComputed(2, 2));
+    CHECK_FALSE(fx.table().isComputed(0, 2));
+    CHECK(fx.table().cols[2].formulaSource == "A4 * 2");
+    CHECK(fx.engine.renderSource(column) == "A4 * 2");
 
     insert.undo(fx.context);
-    CHECK(fx.table().rowPos(formulaKey.rowId) == 0);
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 1);
-    CHECK(fx.table().valueAt(0, 2).number() == Catch::Approx(42.0));
+    fx.settle();
+    CHECK(fx.table().rowPos(namedRow) == 1);
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
+    CHECK(fx.engine.renderSource(column) == "A2 * 2");
 }
-
 TEST_CASE("RemoveRowsCommand brings rows back with ids, cells, styles and merges", "[app][commands][structure]")
 {
     Fixture fx(8, 4);
@@ -608,29 +712,31 @@ TEST_CASE("RemoveRowsCommand brings rows back with ids, cells, styles and merges
     CHECK_FALSE(zero.execute(fx.context, error));
 }
 
-TEST_CASE("A formula in C1 reading A2 survives RemoveRows and its undo", "[app][commands][structure][formulas]")
+TEST_CASE("A column formula naming a cell survives RemoveRows and its undo", "[app][commands][structure][formulas]")
 {
     Fixture fx;
-    fx.model.cellAt(fx.tableId, fx.key(1, 0).rowId, fx.key(1, 0).colId).value = core::CellValue::number(21.0);
-    const core::CellKey formulaKey = installFormula(fx, fx.table(), 0, 2);
-    CHECK(fx.table().valueAt(0, 2).number() == Catch::Approx(42.0));
-    CHECK(fx.table().cell(formulaKey.rowId, formulaKey.colId)->formula == "A2*2");
+    editCell(fx, fx.table(), 1, 0, core::CellValue::number(21.0));
+    const core::ColumnKey column = installFormula(fx, fx.table(), 2);
+    CHECK(fx.table().cols[2].formulaSource == "A2 * 2");
 
-    app::RemoveRowsCommand remove(fx.tableId, 0, 1); // removes the formula's own row
+    // Takes away the row the formula names: every row of the column shows #REF!.
+    app::RemoveRowsCommand remove(fx.tableId, 1, 1);
     std::string error;
     REQUIRE(remove.execute(fx.context, error));
-    CHECK(fx.table().cell(formulaKey.rowId, formulaKey.colId) == nullptr);
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 0); // gone with the row
+    fx.settle();
+    CHECK(fx.table().rowCount() == 5);
+    for (int row = 1; row < 5; ++row) {
+        CHECK(fx.table().valueAt(row, 2).errorCode() == core::ErrorCode::Ref);
+    }
+    CHECK(fx.engine.renderSource(column) == "#REF! * 2");
 
+    // The row comes back under its id: the reference heals and computes again.
     remove.undo(fx.context);
-    const core::Cell* cell = fx.table().cell(formulaKey.rowId, formulaKey.colId);
-    REQUIRE(cell != nullptr);
-    CHECK(cell->isFormula());
-    CHECK(cell->formula == "A2*2"); // the same source, still reading the same A2 id
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 1); // registered again
-    CHECK(fx.table().valueAt(0, 2).number() == Catch::Approx(42.0));
+    fx.settle();
+    CHECK(fx.table().cols[2].formulaSource == "A2 * 2"); // the same source, still naming the same row id
+    CHECK(fx.table().valueAt(1, 2).number() == Catch::Approx(42.0));
+    CHECK(fx.table().valueAt(2, 2).number() == Catch::Approx(42.0));
 }
-
 TEST_CASE("RemoveColumnsCommand brings columns back with widths, cells and merges", "[app][commands][structure]")
 {
     Fixture fx(6, 5);
@@ -1222,9 +1328,9 @@ TEST_CASE("RemoveSheetCommand restores the sheet, its objects and its place", "[
     core::Sheet& extra = fx.model.addSheet("报表");
     auto& table = fx.model.addTable(extra.id, "明细", 0.0, 0.0, 5, 3);
     const core::EntityId tableId = table.id();
-    fx.model.cellAt(tableId, table.rowIdAt(1), table.colIdAt(0)).value = core::CellValue::number(21.0);
-    const core::CellKey formulaKey = installFormula(fx, table, 0, 1);
-    CHECK(table.valueAt(0, 1).number() == Catch::Approx(42.0));
+    editCell(fx, table, 1, 0, core::CellValue::number(21.0));
+    installFormula(fx, table, 1);
+    CHECK(table.valueAt(1, 1).number() == Catch::Approx(42.0));
     auto& text = fx.model.addObject(std::make_unique<core::TextBox>(core::kInvalidId, extra.id, "便签"));
     text.text = "注";
     const core::EntityId textId = text.id();
@@ -1239,10 +1345,11 @@ TEST_CASE("RemoveSheetCommand restores the sheet, its objects and its place", "[
     CHECK(fx.model.objectById(tableId) == nullptr); // everything on the sheet is gone
     CHECK(fx.model.objectById(textId) == nullptr);
     CHECK(command.label() == "删除工作表");
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 0);
+    fx.settle();
 
     const std::string afterFirst = fingerprint(fx.model);
     command.undo(fx.context);
+    fx.settle();
     CHECK(fingerprint(fx.model) == before); // appearance, objects, formulas: all back
     REQUIRE(fx.model.sheets().size() == 2);
     CHECK(fx.model.sheets()[1].id == extra.id); // the same place among the sheets
@@ -1251,10 +1358,11 @@ TEST_CASE("RemoveSheetCommand restores the sheet, its objects and its place", "[
     REQUIRE(restoredTable != nullptr); // objects keep their ids
     CHECK(restoredTable->name() == "明细");
     CHECK(fx.model.objectById<core::TextBox>(textId)->zIndex() == 1); // and their z-order
-    CHECK(restoredTable->valueAt(0, 1).number() == Catch::Approx(42.0));
-    CHECK(fx.engine.recalc(std::vector<core::CellKey>{formulaKey}).evaluated == 1); // formulas registered again
+    CHECK(restoredTable->cols[1].isFormula()); // the column formula came along
+    CHECK(restoredTable->valueAt(1, 1).number() == Catch::Approx(42.0));
 
     REQUIRE(command.execute(fx.context, error));
+    fx.settle();
     CHECK(fingerprint(fx.model) == afterFirst);
 }
 
@@ -1367,17 +1475,15 @@ TEST_CASE("A copied table has ids of its own and its formulas read the copies", 
 {
     Fixture fx;
     core::Table& data = fx.table();
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(21.0);
+    editCell(fx, data, 1, 0, core::CellValue::number(21.0));
     core::Table& summary = fx.model.addTable(fx.sheetId, "汇总", 500.0, 100.0, 4, 3);
     const core::EntityId summaryId = summary.id();
-    fx.model.cellAt(summaryId, summary.rowIdAt(1), summary.colIdAt(1)).value = core::CellValue::number(10.0);
-    const core::CellKey crossKey = keyOf(summary, 0, 0);
-    const core::CellKey selfKey = keyOf(summary, 2, 1);
-    std::string error;
-    app::SetFormulasCommand formulas({{crossKey, "=数据::A2 * 2"}, {selfKey, "=B2 + 1"}});
-    REQUIRE(formulas.execute(fx.context, error));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, selfKey}).evaluated == 2);
-    REQUIRE(summary.valueAt(0, 0).number() == Catch::Approx(42.0));
+    editCell(fx, summary, 1, 1, core::CellValue::number(10.0));
+    // Column A of the summary names a cell of the data table; column C reads
+    // the summary's own column B, row by row.
+    installFormula(fx, summary, 0, "数据::A2 * 2");
+    installFormula(fx, summary, 2, "B + 1");
+    REQUIRE(summary.valueAt(1, 0).number() == Catch::Approx(42.0));
     // A sort rule names its column by id; the copy's rule names the copy's column.
     summary.sortRulesJson = R"([{"colId":)" + std::to_string(summary.colIdAt(1)) + R"(,"descending":true}])";
     fx.model.setSortRules(summaryId, summary.sortRulesJson);
@@ -1391,10 +1497,12 @@ TEST_CASE("A copied table has ids of its own and its formulas read the copies", 
     (void)ids.copyOf(summary.id());
     app::ObjectCopy dataCopy = app::copyObject(fx.model, data, fx.sheetId, ids);
     app::ObjectCopy summaryCopy = app::copyObject(fx.model, summary, fx.sheetId, ids);
-    app::AddObjectCommand addData(std::move(dataCopy.object), std::move(dataCopy.formulas));
-    app::AddObjectCommand addSummary(std::move(summaryCopy.object), std::move(summaryCopy.formulas));
+    std::string error;
+    app::AddObjectCommand addData(std::move(dataCopy.object));
+    app::AddObjectCommand addSummary(std::move(summaryCopy.object));
     REQUIRE(addData.execute(fx.context, error));
     REQUIRE(addSummary.execute(fx.context, error));
+    fx.settle();
     REQUIRE(fx.model.tableById(data.id()) == &data); // the originals are untouched
 
     const core::Table* copiedData = fx.model.tableById(addData.objectId());
@@ -1415,36 +1523,34 @@ TEST_CASE("A copied table has ids of its own and its formulas read the copies", 
     CHECK(copiedSummary->sortRulesJson.find("\"colId\":" + std::to_string(copiedSummary->colIdAt(1)) + ",") != std::string::npos);
     CHECK(copiedSummary->sortRulesJson.find("\"colId\":" + std::to_string(summary.colIdAt(1)) + ",") == std::string::npos);
 
-    const core::CellKey copiedCross = keyOf(*copiedSummary, 0, 0);
-    const core::CellKey copiedSelf = keyOf(*copiedSummary, 2, 1);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{copiedCross, copiedSelf}).evaluated == 2);
-    CHECK(copiedSummary->valueAt(0, 0).number() == Catch::Approx(42.0));
-    CHECK(copiedSummary->valueAt(2, 1).number() == Catch::Approx(11.0));
-    CHECK(copiedSummary->cell(copiedCross.rowId, copiedCross.colId)->formula.find("数据 2") != std::string::npos);
+    CHECK(copiedSummary->valueAt(1, 0).number() == Catch::Approx(42.0));
+    CHECK(copiedSummary->valueAt(1, 2).number() == Catch::Approx(11.0));
+    // The formulas of the copy read the copies, and say so.
+    CHECK(copiedSummary->cols[0].formulaSource == "'数据 2'::A2 * 2"); // a name with a space is quoted
+    CHECK(copiedSummary->cols[2].formulaSource == "B + 1");
 
     // Only the copy of the data table moves the copied formula.
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(5.0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
-    CHECK(summary.valueAt(0, 0).number() == Catch::Approx(10.0));
-    CHECK(copiedSummary->valueAt(0, 0).number() == Catch::Approx(42.0));
-    fx.model.cellAt(addData.objectId(), copiedData->rowIdAt(1), copiedData->colIdAt(0)).value = core::CellValue::number(1.0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
-    CHECK(copiedSummary->valueAt(0, 0).number() == Catch::Approx(2.0));
+    editCell(fx, data, 1, 0, core::CellValue::number(5.0));
+    CHECK(summary.valueAt(1, 0).number() == Catch::Approx(10.0));
+    CHECK(copiedSummary->valueAt(1, 0).number() == Catch::Approx(42.0));
+    editCell(fx, *const_cast<core::Table*>(copiedData), 1, 0, core::CellValue::number(1.0));
+    CHECK(summary.valueAt(1, 0).number() == Catch::Approx(10.0));
+    CHECK(copiedSummary->valueAt(1, 0).number() == Catch::Approx(2.0));
 
     // The two undo steps take the copies away, formula nodes included; the
-    // copies come back under the ids they had.
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(21.0);
-    fx.model.cellAt(addData.objectId(), copiedData->rowIdAt(1), copiedData->colIdAt(0)).value = core::CellValue::number(21.0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
+    // copies come back under the ids they had. (The edits are taken back
+    // first, so that the fingerprints compare like with like.)
+    editCell(fx, data, 1, 0, core::CellValue::number(21.0));
+    editCell(fx, *const_cast<core::Table*>(copiedData), 1, 0, core::CellValue::number(21.0));
     const std::vector<core::EntityId> copiedRows = copiedData->rowIds();
     addSummary.undo(fx.context);
     addData.undo(fx.context);
+    fx.settle();
     CHECK(sameFingerprint("undo copies", fingerprint(fx.model), before));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
     REQUIRE(addData.execute(fx.context, error));
     REQUIRE(addSummary.execute(fx.context, error));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross, copiedSelf}).evaluated == 3);
-    CHECK(fx.model.tableById(addSummary.objectId())->valueAt(0, 0).number() == Catch::Approx(42.0));
+    fx.settle();
+    CHECK(fx.model.tableById(addSummary.objectId())->valueAt(1, 0).number() == Catch::Approx(42.0));
     CHECK(fx.model.tableById(addData.objectId())->rowIds() == copiedRows);
 }
 
@@ -1452,13 +1558,10 @@ TEST_CASE("A copy of one table keeps reading the tables that were not copied", "
 {
     Fixture fx;
     core::Table& data = fx.table();
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(21.0);
+    editCell(fx, data, 1, 0, core::CellValue::number(21.0));
     core::Table& summary = fx.model.addTable(fx.sheetId, "汇总", 500.0, 100.0, 4, 3);
-    const core::CellKey crossKey = keyOf(summary, 0, 0);
+    installFormula(fx, summary, 0, "数据::A2 * 2");
     std::string error;
-    app::SetFormulasCommand formulas({{crossKey, "=数据::A2 * 2"}});
-    REQUIRE(formulas.execute(fx.context, error));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey}).evaluated == 1);
     // A chart reads the data table.
     auto& chart = fx.model.addObject(std::make_unique<core::Chart>(core::kInvalidId, fx.sheetId, "图表"));
     core::ChartSource spec;
@@ -1473,22 +1576,48 @@ TEST_CASE("A copy of one table keeps reading the tables that were not copied", "
     app::CopyIds ids(fx.model);
     app::ObjectCopy tableCopy = app::copyObject(fx.model, summary, fx.sheetId, ids);
     app::ObjectCopy chartCopy = app::copyObject(fx.model, chart, fx.sheetId, ids);
-    app::AddObjectCommand addTable(std::move(tableCopy.object), std::move(tableCopy.formulas));
+    app::AddObjectCommand addTable(std::move(tableCopy.object));
     app::AddObjectCommand addChart(std::move(chartCopy.object));
     REQUIRE(addTable.execute(fx.context, error));
     REQUIRE(addChart.execute(fx.context, error));
+    fx.settle();
 
     // Nothing of what they read was copied: both still read the data table.
     const core::Table* copiedSummary = fx.model.tableById(addTable.objectId());
     REQUIRE(copiedSummary != nullptr);
-    const core::CellKey copiedCross = keyOf(*copiedSummary, 0, 0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
-    CHECK(copiedSummary->valueAt(0, 0).number() == Catch::Approx(42.0));
-    CHECK(copiedSummary->cell(copiedCross.rowId, copiedCross.colId)->formula == "数据::A2 * 2");
+    CHECK(copiedSummary->valueAt(1, 0).number() == Catch::Approx(42.0));
+    CHECK(copiedSummary->cols[0].formulaSource == "数据::A2 * 2");
+    editCell(fx, data, 1, 0, core::CellValue::number(10.5));
+    CHECK(copiedSummary->valueAt(1, 0).number() == Catch::Approx(21.0));
     const std::optional<core::ChartSource> copiedSpec = core::chartSource(*fx.model.objectById<core::Chart>(addChart.objectId()));
     REQUIRE(copiedSpec.has_value());
     CHECK(copiedSpec->tableId == data.id());
     CHECK(copiedSpec->endColId == data.colIdAt(2));
+}
+
+TEST_CASE("A table copied alone reads its own cells in the copy", "[app][commands][copy]")
+{
+    Fixture fx;
+    core::Table& data = fx.table();
+    editCell(fx, data, 1, 0, core::CellValue::number(21.0));
+    installFormula(fx, data, 2, "A2 * 2");
+    REQUIRE(data.valueAt(1, 2).number() == Catch::Approx(42.0));
+
+    // Nothing else is copied with it: the cell its formula names is copied
+    // along inside the table, and the formula of the copy names that one.
+    std::string error;
+    app::CopyIds ids(fx.model);
+    app::ObjectCopy copy = app::copyObject(fx.model, data, fx.sheetId, ids);
+    app::AddObjectCommand add(std::move(copy.object));
+    REQUIRE(add.execute(fx.context, error));
+    fx.settle();
+    const core::Table* copied = fx.model.tableById(add.objectId());
+    REQUIRE(copied != nullptr);
+    CHECK(copied->cols[2].formulaSource == "A2 * 2");
+    CHECK(copied->valueAt(1, 2).number() == Catch::Approx(42.0));
+    editCell(fx, data, 1, 0, core::CellValue::number(5.0));
+    CHECK(data.valueAt(1, 2).number() == Catch::Approx(10.0));
+    CHECK(copied->valueAt(1, 2).number() == Catch::Approx(42.0)); // reads the copy's own A2
 }
 
 TEST_CASE("DuplicateSheetCommand puts an independent copy right after the sheet", "[app][commands][sheets]")
@@ -1496,13 +1625,10 @@ TEST_CASE("DuplicateSheetCommand puts an independent copy right after the sheet"
     Fixture fx;
     fx.model.addSheet("报表");
     core::Table& data = fx.table();
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(21.0);
+    editCell(fx, data, 1, 0, core::CellValue::number(21.0));
     core::Table& summary = fx.model.addTable(fx.sheetId, "汇总", 500.0, 100.0, 4, 3);
-    const core::CellKey crossKey = keyOf(summary, 0, 0);
+    installFormula(fx, summary, 0, "数据::A2 * 2");
     std::string error;
-    app::SetFormulasCommand formulas({{crossKey, "=数据::A2 * 2"}});
-    REQUIRE(formulas.execute(fx.context, error));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey}).evaluated == 1);
     auto& chart = fx.model.addObject(std::make_unique<core::Chart>(core::kInvalidId, fx.sheetId, "图表"));
     core::ChartSource spec;
     spec.tableId = data.id();
@@ -1519,6 +1645,7 @@ TEST_CASE("DuplicateSheetCommand puts an independent copy right after the sheet"
 
     app::DuplicateSheetCommand command(fx.sheetId);
     REQUIRE(command.execute(fx.context, error));
+    fx.settle();
     CHECK(command.label() == "复制工作表");
     REQUIRE(fx.model.sheets().size() == 3);
     {
@@ -1561,9 +1688,8 @@ TEST_CASE("DuplicateSheetCommand puts an independent copy right after the sheet"
     CHECK(copiedData->rowIds() != data.rowIds());
     CHECK(copiedSummary->mergedRanges.size() == 1);
     CHECK(copiedSummary->mergedRanges.front().startRowId == copiedSummary->rowIdAt(2));
-    const core::CellKey copiedCross = keyOf(*copiedSummary, 0, 0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
-    CHECK(copiedSummary->valueAt(0, 0).number() == Catch::Approx(42.0));
+    CHECK(copiedSummary->valueAt(1, 0).number() == Catch::Approx(42.0));
+    CHECK(copiedSummary->cols[0].formulaSource == "数据::A2 * 2"); // the copy's own "数据"
     const core::Chart* copiedChart = [&] {
         for (const auto& object : copy.objects) {
             if (const auto* found = dynamic_cast<const core::Chart*>(object.get())) return found;
@@ -1577,26 +1703,26 @@ TEST_CASE("DuplicateSheetCommand puts an independent copy right after the sheet"
 
     // The copy does not depend on the original: a change there moves only the
     // original's formula. (The edit is taken back before the round trip.)
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(1.0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
-    CHECK(summary.valueAt(0, 0).number() == Catch::Approx(2.0));
-    CHECK(fx.model.tableById(copiedSummaryId)->valueAt(0, 0).number() == Catch::Approx(42.0));
-    fx.model.cellAt(fx.tableId, data.rowIdAt(1), data.colIdAt(0)).value = core::CellValue::number(21.0);
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, copiedCross}).evaluated == 2);
+    editCell(fx, data, 1, 0, core::CellValue::number(1.0));
+    CHECK(summary.valueAt(1, 0).number() == Catch::Approx(2.0));
+    CHECK(fx.model.tableById(copiedSummaryId)->valueAt(1, 0).number() == Catch::Approx(42.0));
+    editCell(fx, data, 1, 0, core::CellValue::number(21.0));
     CHECK(fingerprint(fx.model) == afterFirst);
 
     // The round trip; as in the session, the recalculation follows each run.
     command.undo(fx.context);
+    fx.settle();
     CHECK(fingerprint(fx.model) == before);
     REQUIRE(command.execute(fx.context, error));
-    REQUIRE(fx.engine.recalc(std::vector<core::CellKey>{crossKey, keyOf(*fx.model.tableById(copiedSummaryId), 0, 0)}).evaluated == 2);
+    fx.settle();
     CHECK(sameFingerprint("redo", fingerprint(fx.model), afterFirst));
     CHECK(fx.model.sheetById(command.copyId()) != nullptr);
-    CHECK(fx.model.tableById(copiedSummaryId)->valueAt(0, 0).number() == Catch::Approx(42.0));
+    CHECK(fx.model.tableById(copiedSummaryId)->valueAt(1, 0).number() == Catch::Approx(42.0));
 
     // Duplicating twice gives two sheets, the newest next to the original.
     app::DuplicateSheetCommand again(fx.sheetId);
     REQUIRE(again.execute(fx.context, error));
+    fx.settle();
     REQUIRE(fx.model.sheets().size() == 4);
     CHECK(fx.model.sheets()[1].name == "概览 副本 2");
     CHECK(fx.model.sheets()[2].name == "概览 副本");

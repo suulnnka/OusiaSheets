@@ -3,6 +3,7 @@
 #include "app/DocumentSession.h"
 #include "app/RowSort.h"
 #include "app/commands/Commands.h"
+#include "app/commands/ObjectCopy.h"
 #include "core/util/ColumnLabel.h"
 #include "core/value/ValueFormatter.h"
 #include "ui/canvas/CanvasArea.h"
@@ -139,6 +140,18 @@ QIcon objectIcon(const QString& kind)
         painter.drawText(QRectF(0, 0, 48, 48), Qt::AlignCenter, "fx");
         return QIcon(pixmap);
     }
+    // The column formula: a column of a table whose strip carries the fx badge.
+    if (kind == "formula") {
+        return drawnIcon([](QPainter* p, const QRectF& r) {
+            p->drawRoundedRect(r, 4, 4);
+            p->drawLine(QPointF(r.left(), r.top() + r.height() / 3), QPointF(r.right(), r.top() + r.height() / 3));
+            p->drawLine(QPointF(r.left() + r.width() / 3, r.top() + r.height() / 3), QPointF(r.left() + r.width() / 3, r.bottom()));
+            p->drawLine(QPointF(r.left() + 2 * r.width() / 3, r.top() + r.height() / 3), QPointF(r.left() + 2 * r.width() / 3, r.bottom()));
+            const double middle = r.left() + r.width() / 2;
+            p->drawLine(QPointF(middle - r.width() / 8, r.top() + r.height() / 6), QPointF(middle + r.width() / 8, r.top() + r.height() / 6));
+            p->drawLine(QPointF(middle - r.width() / 8, r.top() + r.height() / 4), QPointF(middle + r.width() / 8, r.top() + r.height() / 4));
+        });
+    }
     if (kind == "query") {
         return drawnIcon([](QPainter* p, const QRectF& r) {
             p->drawEllipse(QPointF(r.center().x(), r.top() + 6), r.width() / 2, 6);
@@ -247,24 +260,27 @@ private:
                 for (int row = 0; row < table->rowCount(); ++row) {
                     for (int col = 0; col < table->colCount(); ++col) {
                         const core::Cell* cell = table->cell(table->rowIdAt(row), table->colIdAt(col));
-                        if (cell == nullptr || cell->effectiveValue().isEmpty()) {
+                        if (cell == nullptr || cell->value.isEmpty()) {
                             continue;
                         }
                         const core::CellFormat* format = model.formats().find(cell->formatId);
-                        const std::string text = core::ValueFormatter::text(cell->effectiveValue(), format != nullptr ? *format : core::CellFormat{}, context);
+                        const std::string text = core::ValueFormatter::text(cell->value, format != nullptr ? *format : core::CellFormat{}, context);
                         if (!containsIgnoreCase(text, needle)) {
                             continue;
                         }
+                        // What a column formula computes is found like any
+                        // value, but replaced only through the formula.
+                        const bool computed = table->isComputed(row, col);
                         const Target target{table->id(), row, col};
                         const core::CellKey key{table->id(), table->rowIdAt(row), table->colIdAt(col)};
-                        matches_.push_back(Match{target, QString::fromStdString(text), cell->isFormula(), key});
+                        matches_.push_back(Match{target, QString::fromStdString(text), computed, key});
                         auto* item = new QListWidgetItem(QString("%1 :: %2  %3%4   %5")
                                 .arg(QString::fromStdString(sheet.name), QString::fromStdString(table->name()),
                                     QString::fromStdString(core::columnLabel(col)), QString::number(row + 1),
                                     QString::fromStdString(text)),
                             results_);
                         item->setData(Qt::UserRole, static_cast<qlonglong>(matches_.size() - 1));
-                        item->setToolTip(cell->isFormula() ? "公式单元格（不会被替换）" : "");
+                        item->setToolTip(computed ? "公式列的计算结果（不会被替换）" : "");
                     }
                 }
             }
@@ -285,8 +301,8 @@ private:
         const std::string replacement = replace_->text().toStdString();
         std::vector<std::pair<core::CellKey, core::CellValue>> cells;
         for (const auto& match : matches_) {
-            if (match.formula || !match.text.contains(find_->text(), Qt::CaseInsensitive)) {
-                continue; // formulas keep their source
+            if (match.computed || !match.text.contains(find_->text(), Qt::CaseInsensitive)) {
+                continue; // a formula column keeps what its formula computes
             }
             QString text = match.text;
             text.replace(find_->text(), QString::fromStdString(replacement), Qt::CaseInsensitive);
@@ -314,7 +330,8 @@ private:
     struct Match {
         Target target;
         QString text;
-        bool formula = false;
+        // The value is what a column formula computes.
+        bool computed = false;
         core::CellKey key;
     };
 
@@ -573,6 +590,12 @@ void MainWindow::buildMenus()
     connect(addMenuAction(table, "toHeaderRows", "将所选行转为标题行"), &QAction::triggered, this, [this] { convertRowsToBand("header"); });
     connect(addMenuAction(table, "toFooterRows", "将所选行转为表尾行"), &QAction::triggered, this, [this] { convertRowsToBand("footer"); });
     connect(addMenuAction(table, "toBodyRows", "将所选行转为正文行"), &QAction::triggered, this, [this] { convertRowsToBand("body"); });
+    table->addSeparator();
+    // A formula is a property of the column (doc 04 section 2.1).
+    connect(addMenuAction(table, "editColumnFormula", "设置 / 编辑所选列的公式…"), &QAction::triggered, this,
+        &MainWindow::editSelectedColumnFormula);
+    connect(addMenuAction(table, "clearColumnFormula", "清除所选列的公式（转为普通数据列）"), &QAction::triggered, this,
+        &MainWindow::clearSelectedColumnFormula);
 
     QMenu* sheet = menuBar()->addMenu("工作表(&S)");
     connect(addMenuAction(sheet, "newSheet", "新建工作表"), &QAction::triggered, this, &MainWindow::addSheet);
@@ -679,6 +702,7 @@ void MainWindow::buildToolBar()
     }
     shape->setMenu(shapeMenu);
     addButton("媒体", "media", "insertImage", "插入图片");
+    addButton("公式", "formula", "editColumnFormula", "编辑当前列的列公式（公式属于整列）");
     addButton("函数", "functions", "scriptLibrary", "JS 函数库 (Ctrl+Shift+J)");
 
     auto* rightSpacer = new QWidget(bar);
@@ -756,6 +780,11 @@ void MainWindow::wireSession()
 
     connect(inspector_, &InspectorView::selectionRequested, canvas_, qOverload<const SelectionState&>(&CanvasArea::setSelection));
     connect(inspector_, &InspectorView::focusRequested, canvas_, &CanvasArea::focusObject);
+    // The inspector edits the formula of a column in the canvas's floating editor.
+    connect(inspector_, &InspectorView::columnFormulaRequested, this, [this](core::EntityId tableId, int col) {
+        canvas_->finishEditing(false);
+        canvas_->editColumnFormula(tableId, col);
+    });
     connect(inspector_, &InspectorView::scriptLibraryRequested, this, &MainWindow::showScriptLibrary);
     connect(inspector_, &InspectorView::sqlWorkbenchRequested, this, &MainWindow::showSqlWorkbench);
 
@@ -852,6 +881,12 @@ void MainWindow::updateActions()
     actions_.value("toHeaderRows")->setEnabled(bandable && wholeRows);
     actions_.value("toFooterRows")->setEnabled(bandable && wholeRows);
     actions_.value("toBodyRows")->setEnabled(bandable && wholeRows);
+    // A column formula belongs to one column: the selected one, or the one
+    // of the current cell; clearing needs a formula to clear.
+    const int formulaColumn = axis && selection.cells->colCount() == 1 ? selection.cells->normalized().col1 : -1;
+    actions_.value("editColumnFormula")->setEnabled(formulaColumn >= 0 && formulaColumn < table->colCount() && !editing_);
+    actions_.value("clearColumnFormula")->setEnabled(
+        formulaColumn >= 0 && formulaColumn < table->colCount() && table->isFormulaColumn(formulaColumn) && !editing_);
 
     // Sheets, and objects (the table of the selected cells counts as one).
     for (const char* name : {"newSheet", "renameSheet", "duplicateSheet", "exportSheetCsv"}) {
@@ -1684,11 +1719,49 @@ void MainWindow::showCanvasContextMenu()
         add("toHeaderRows");
         add("toFooterRows");
         add("toBodyRows");
+        // The menu of a column strip offers the formula of the column (doc 01 section 4).
+        if (selection.cells->colCount() == 1) {
+            menu->addSeparator();
+            add("editColumnFormula");
+            add("clearColumnFormula");
+        }
         menu->addSeparator();
         add("mergeCells");
         add("unmergeCells");
     }
     menu->popup(QCursor::pos());
+}
+
+// ---------------------------------------------------------------------------------------------
+// column formulas
+// ---------------------------------------------------------------------------------------------
+
+void MainWindow::editSelectedColumnFormula()
+{
+    const SelectionState& selection = canvas_->selection();
+    const core::Table* table = selection.hasTableFocus() ? session_.model().tableById(selection.activeTable) : nullptr;
+    if (table == nullptr || !selection.isCellSelection() || selection.cells->colCount() != 1) {
+        showMessages("请先选择一列，或把光标放在要编辑公式的列里");
+        return;
+    }
+    const CellRange columns = selection.cells->normalized();
+    // A whole column previews its first data row; a cell selection the row
+    // of the current cell.
+    const bool wholeColumn = columns.row1 == 0 && columns.row2 == table->rowCount() - 1;
+    canvas_->finishEditing(false);
+    canvas_->editColumnFormula(selection.activeTable, columns.col1, wholeColumn ? -1 : selection.currentRow);
+}
+
+void MainWindow::clearSelectedColumnFormula()
+{
+    const SelectionState& selection = canvas_->selection();
+    const core::Table* table = selection.hasTableFocus() ? session_.model().tableById(selection.activeTable) : nullptr;
+    if (table == nullptr || !selection.isCellSelection() || selection.cells->colCount() != 1) {
+        showMessages("请先选择要清除公式的列");
+        return;
+    }
+    canvas_->finishEditing(false);
+    canvas_->clearColumnFormula(selection.activeTable, selection.cells->normalized().col1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1731,7 +1804,7 @@ void MainWindow::duplicateObjects()
         const core::Rect bounds = copy.object->bounds();
         copy.object->setBounds(core::Rect{bounds.x + 20.0, bounds.y + 20.0, bounds.width, bounds.height});
         added.push_back(copy.object->id());
-        group->add(std::make_unique<app::AddObjectCommand>(std::move(copy.object), std::move(copy.formulas)));
+        group->add(std::make_unique<app::AddObjectCommand>(std::move(copy.object)));
     }
     if (session_.execute(std::move(group)) && !added.empty()) {
         SelectionState next;
@@ -1932,8 +2005,8 @@ void MainWindow::showAbout() const
     QMessageBox::about(const_cast<MainWindow*>(this), "关于 OusiaSheets",
         "<h3>OusiaSheets 0.1.0</h3>"
         "<p>Apple Numbers 风格的自由画布电子表格。</p>"
-        "<p>文稿是一个 SQLite 单文件（<code>.ousia</code>）；单元格公式是 JavaScript 混合公式，"
-        "由 QuickJS-ng 沙箱计算；文档内的表格可以用只读 SQL 查询。</p>"
+        "<p>文稿是一个 SQLite 单文件（<code>.ousia</code>）；列公式是 JavaScript 混合公式，"
+        "属于整列、对该列的数据行逐行计算，由 QuickJS-ng 沙箱求值；文档内的表格可以用只读 SQL 查询。</p>"
         "<p>C++20 · Qt 6 · SQLite · QuickJS-ng</p>");
 }
 
@@ -1943,7 +2016,8 @@ void MainWindow::showShortcuts() const
         "<table cellspacing='4'>"
         "<tr><td>新建 / 打开 / 存储</td><td>Ctrl+N / Ctrl+O / Ctrl+S</td></tr>"
         "<tr><td>撤销 / 重做</td><td>Ctrl+Z / Ctrl+Y（或 Ctrl+Shift+Z）</td></tr>"
-        "<tr><td>输入公式</td><td>=</td></tr>"
+        "<tr><td>编辑当前列的公式（公式属于整列）</td><td>=（或点击列头的 fx 徽标）</td></tr>"
+        "<tr><td>上一行 / 下一行的同一列</td><td>列名$1 / 列名$-1（如 余额$1）</td></tr>"
         "<tr><td>加粗 / 斜体 / 下划线</td><td>Ctrl+B / Ctrl+I / Ctrl+U</td></tr>"
         "<tr><td>插入上方 / 下方行</td><td>Alt+↑ / Alt+↓</td></tr>"
         "<tr><td>插入左侧 / 右侧列</td><td>Alt+← / Alt+→</td></tr>"

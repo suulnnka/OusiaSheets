@@ -1,7 +1,6 @@
 #pragma once
 
 #include "app/Command.h"
-#include "app/commands/ObjectCopy.h"
 
 #include "core/model/CanvasObject.h"
 #include "core/model/Cell.h"
@@ -35,7 +34,9 @@ namespace ousia::app {
 
 // Replaces cell content with literal values: what typing into a cell,
 // pasting values and clearing produce. core::CellValue{} empties the cell;
-// style and format stay. A formula in one of the cells goes away.
+// style and format stay. The data rows of a formula column are computed, not
+// typed: they are left alone, and the command refuses when they were all it
+// was asked to write.
 class EditCellsCommand : public ICommand {
 public:
     explicit EditCellsCommand(std::vector<std::pair<core::CellKey, core::CellValue>> cells);
@@ -52,24 +53,31 @@ private:
     std::vector<std::pair<core::CellKey, std::optional<core::Cell>>> previous_;
 };
 
-// Installs formulas ("= ..." or without the leading "=") or replaces them.
-// An empty source removes the formula and leaves an empty cell.
-// *allowInvalid* stores a source that does not compile, so that the cell
-// shows #SYNTAX! and the user can repair it in place, as the cell editor
-// does; otherwise such a source refuses the whole command.
-class SetFormulasCommand : public ICommand {
+// Sets or replaces the formula of a column (doc 04 section 2.1); *source* is
+// the text after the "=" (a leading "=" is dropped), empty to clear the
+// formula. A cleared column is a data column again. Either way the values its
+// data rows showed before — what the user had typed, or what an earlier
+// formula computed — are what undo puts back.
+// *allowInvalid* stores a source that does not compile, so that the data rows
+// show #SYNTAX! and the user can repair it in place, as the column formula
+// editor does; otherwise such a source refuses the whole command.
+class SetColumnFormulaCommand : public ICommand {
 public:
-    explicit SetFormulasCommand(std::vector<std::pair<core::CellKey, std::string>> sources, bool allowInvalid = false);
+    explicit SetColumnFormulaCommand(core::ColumnKey column, std::string source, bool allowInvalid = false);
 
     std::string label() const override;
-    std::uint64_t mergeId() const override;
-    bool tryMerge(const ICommand& next) override;
     bool execute(CommandContext& ctx, std::string& error) override;
     void undo(CommandContext& ctx) override;
 
 private:
-    std::vector<std::pair<core::CellKey, std::string>> sources_;
-    std::vector<std::pair<core::CellKey, std::optional<core::Cell>>> previous_;
+    core::ColumnKey column_;
+    std::string source_;
+    // The formula as it was before the last execute().
+    std::string previousSource_;
+    std::string previousIr_;
+    // The data row cells that showed something, by cell: nullopt when the
+    // sparse store did not hold the cell.
+    std::vector<std::pair<core::CellKey, std::optional<core::Cell>>> previousCells_;
     bool allowInvalid_ = false;
 };
 
@@ -349,12 +357,11 @@ std::unique_ptr<core::Table> makeTable(const core::DocumentModel& model, core::E
     double x, double y, int rowCount, int colCount);
 
 // Puts an object on its sheet. An unset id is allocated at the first run and
-// kept, so that undo and redo show the same object. *formulas* are the
-// formulas of a copied table (see copyObject): they are stored every time the
-// object is put on its sheet.
+// kept, so that undo and redo show the same object. A table carries its
+// column formulas with it (see copyObject).
 class AddObjectCommand : public ICommand {
 public:
-    explicit AddObjectCommand(std::unique_ptr<core::CanvasObject> object, std::vector<CopiedFormula> formulas = {});
+    explicit AddObjectCommand(std::unique_ptr<core::CanvasObject> object);
     std::string label() const override;
     bool execute(CommandContext& ctx, std::string& error) override;
     void undo(CommandContext& ctx) override;
@@ -363,7 +370,6 @@ public:
 
 private:
     std::unique_ptr<core::CanvasObject> object_;
-    std::vector<CopiedFormula> formulas_;
 };
 
 // Takes objects off their sheets. Undo brings them back as they were: same
@@ -533,9 +539,8 @@ private:
     core::EntityId sheetId_;
     core::EntityId copyId_ = core::kInvalidId;
     std::string name_;
-    // The copies as they go on the sheet, bottom to top, and their formulas.
+    // The copies as they go on the sheet, bottom to top.
     std::vector<std::unique_ptr<core::CanvasObject>> objects_;
-    std::vector<std::vector<CopiedFormula>> formulas_;
 };
 
 class RenameSheetCommand : public ICommand {

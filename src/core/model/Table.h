@@ -25,6 +25,9 @@ struct MergedRange {
     friend bool operator==(const MergedRange&, const MergedRange&) = default;
 };
 
+// Table, row and column id of one cell (Document.h).
+struct CellKey;
+
 // An editable table on the canvas: header/footer bands, gap-ordered rows and
 // columns with stable ids, and a sparse cell store (doc 03 section 2).
 //
@@ -62,6 +65,13 @@ public:
         double width = 108.0;
         bool hidden = false;
         std::int32_t styleId = 0;
+        // Column formula (doc 04 section 2.1, table_cols.formula_*): the source
+        // without the leading '=' and the compiled references. An empty source
+        // makes the column a data column whose cells the user fills in.
+        std::string formulaSource;
+        std::string formulaIr;
+
+        bool isFormula() const { return !formulaSource.empty(); }
     };
 
     struct Row {
@@ -98,6 +108,7 @@ public:
     int footerRows() const override;
     bool isRowHidden(int rowPos) const override;
     bool isColHidden(int colPos) const override;
+    bool isFormulaColumn(int colPos) const override;
     bool hasCell(int rowPos, int colPos) const override;
     const CellValue& valueAt(int rowPos, int colPos) const override;
     std::int32_t formatIdAt(int rowPos, int colPos) const override;
@@ -115,6 +126,8 @@ public:
     // --- lookups ---------------------------------------------------------------------
     const Cell* cell(EntityId rowId, EntityId colId) const;
     Cell* cell(EntityId rowId, EntityId colId);
+    const Column* column(EntityId colId) const;
+    Column* column(EntityId colId);
     // Cell at a position, created on demand (does not record a change).
     Cell& cellOrCreate(EntityId rowId, EntityId colId);
     // Drops the cell when it is blank (keeps the store sparse).
@@ -131,6 +144,11 @@ public:
     // Text of the last header row in a column ("" without header rows).
     std::string columnTitle(int colPos) const;
     const MergedRange* mergedRangeAt(int rowIndex, int colIndex) const;
+
+    // Empties the data row cells of *colId*, keeping style and format: what
+    // turning the column into a formula column, or clearing its formula,
+    // does with values the column no longer shows. Returns the emptied cells.
+    std::vector<CellKey> clearColumnValues(EntityId colId);
 
     // --- structure mutation (unrecorded; used by DocumentModel and the loader) -----
     Row& appendRow(EntityId id, std::int64_t orderKey, double height);

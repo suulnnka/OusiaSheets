@@ -4,20 +4,10 @@
 #include "formula/transpiler/FormulaCompiler.h"
 
 #include <algorithm>
-#include <tuple>
 
 namespace ousia::formula {
 
 namespace {
-
-// Areas up to this many cells are tracked as exact point dependencies.
-constexpr std::int64_t kPointLimit = 64;
-
-template <typename T>
-void eraseValue(std::vector<T>& values, const T& value)
-{
-    values.erase(std::remove(values.begin(), values.end(), value), values.end());
-}
 
 template <typename T>
 void pushUnique(std::vector<T>& values, const T& value)
@@ -29,157 +19,172 @@ void pushUnique(std::vector<T>& values, const T& value)
 
 } // namespace
 
-core::CellKey queryTableNode(core::EntityId queryTableId)
+core::ColumnKey queryTableNode(core::EntityId queryTableId)
+{
+    return core::ColumnKey{queryTableId, 0};
+}
+
+core::CellKey queryTableNodeKey(core::EntityId queryTableId)
 {
     return core::CellKey{queryTableId, 0, 0};
 }
 
-bool isQueryTableNode(const core::CellKey& key)
+bool isQueryTableNode(const core::ColumnKey& node)
 {
-    return key.rowId == 0 && key.colId == 0;
+    return node.colId == 0;
 }
 
 void DependencyGraph::clear()
 {
     nodes_.clear();
-    pointDependents_.clear();
-    rangeDependents_.clear();
+    colRelDependents_.clear();
+    absCellDependents_.clear();
+    rangeSubscriptions_.clear();
     gridDependents_.clear();
-    customFunctionDependents_.clear();
+    customFnDependents_.clear();
 }
 
-void DependencyGraph::addDependencies(const core::CellKey& key, Node& node)
+void DependencyGraph::addDependencies(const core::ColumnKey& key, Node& node)
 {
     for (const auto& name : node.customFunctions) {
-        pushUnique(customFunctionDependents_[name], key);
+        pushUnique(customFnDependents_[name], key);
     }
-    for (const auto& ref : node.refs) {
-        pushUnique(gridDependents_[ref.tableId], key);
-        node.grids.push_back(ref.tableId);
 
-        const core::Grid* grid = locator_.gridById(ref.tableId);
-        if (grid == nullptr) {
-            // The table is gone: nothing to watch until the reference is
-            // repaired. The node stays so that it can still be found.
-            continue;
-        }
+    // A query table reading "every column" covers the whole grid.
+    const auto wholeGrid = [](const RefSlot& ref) {
+        return ref.kind == RefSlot::Kind::ColRange && ref.startColId == core::kInvalidId;
+    };
 
-        if (ref.kind == RefSlot::Kind::Cell) {
-            const core::CellKey target{ref.tableId, ref.startRowId, ref.startColId};
-            pushUnique(pointDependents_[target], key);
-            node.points.push_back(target);
-            continue;
-        }
-
-        if (ref.kind == RefSlot::Kind::TitleCell || ref.kind == RefSlot::Kind::TitleRange) {
-            // Which column carries the title is decided by the header cells,
-            // so renaming a header must reach the formula as well.
-            for (int r = 0; r < grid->headerRows(); ++r) {
-                for (int c = 0; c < grid->colCount(); ++c) {
-                    const core::CellKey title{ref.tableId, grid->rowIdAt(r), grid->colIdAt(c)};
-                    pushUnique(pointDependents_[title], key);
-                    node.points.push_back(title);
-                }
+    if (node.isQueryTable) {
+        for (const GridColumnRef& source : node.sources) {
+            pushUnique(gridDependents_[source.gridId], key);
+            RefSlot ref;
+            ref.kind = RefSlot::Kind::ColRange;
+            ref.tableId = source.gridId;
+            // Bands included: the header names the SQL columns, so editing a
+            // header cell makes the query stale too.
+            ref.includeBands = true;
+            if (source.colId != core::kInvalidId) {
+                ref.startColId = source.colId;
+                ref.endColId = source.colId;
             }
+            subscribe(source.gridId, RangeSubscription{key, ref});
+        }
+        return;
+    }
+
+    for (const RefSlot& ref : node.refs) {
+        pushUnique(gridDependents_[ref.tableId], key);
+
+        switch (ref.kind) {
+        case RefSlot::Kind::ColRel: {
+            // Which row a change reaches depends on the row it happens in:
+            // decided in rowDependents().
+            auto& subscribers = colRelDependents_[core::ColumnKey{ref.tableId, ref.colId}];
+            if (std::find(subscribers.begin(), subscribers.end(), ColRelativeSub{key, ref.rowDelta}) == subscribers.end()) {
+                subscribers.push_back(ColRelativeSub{key, ref.rowDelta});
+            }
+            continue;
+        }
+        case RefSlot::Kind::CellAbs:
+            pushUnique(absCellDependents_[core::CellKey{ref.tableId, ref.rowId, ref.colId}], key);
+            continue;
+        case RefSlot::Kind::RangeAbs:
+        case RefSlot::Kind::ColRange:
+            break;
         }
 
-        // A query table reading "every column" is always an area reference.
-        const bool wholeGrid = ref.kind == RefSlot::Kind::ColRange && ref.startColId == core::kInvalidId;
-        const auto bounds = wholeGrid ? std::nullopt : FormulaCompiler::resolveReference(*grid, ref, node.rowPos);
-        if (bounds.has_value()) {
-            const std::int64_t rows = bounds->row2 - bounds->row1 + 1;
-            const std::int64_t cols = bounds->col2 - bounds->col1 + 1;
-            if (rows > 0 && cols > 0 && rows * cols <= kPointLimit) {
-                for (int r = bounds->row1; r <= bounds->row2; ++r) {
-                    for (int c = bounds->col1; c <= bounds->col2; ++c) {
-                        const core::CellKey target{ref.tableId, grid->rowIdAt(r), grid->colIdAt(c)};
-                        pushUnique(pointDependents_[target], key);
-                        node.points.push_back(target);
-                    }
-                }
+        // A query table has no stored ids: its rows are its positions. An
+        // area of it is followed like any other, the grid is just re-read.
+        if (ref.tableId != core::kInvalidId && !wholeGrid(ref)) {
+            if (const core::Grid* grid = locator_.gridById(ref.tableId); grid != nullptr && grid->isQueryTable()) {
+                // The area changes whenever the query runs again.
                 continue;
             }
         }
-        // Large, still empty (growing) or unresolved areas stay dynamic.
-        pushUnique(rangeDependents_[ref.tableId], key);
-        node.areas.push_back(ref.tableId);
+        subscribe(ref.tableId, RangeSubscription{key, ref});
     }
 }
 
-void DependencyGraph::setFormula(const core::CellKey& cell, const FormulaIr& ir)
+// A column subscribes to an area once per reference.
+void DependencyGraph::subscribe(core::EntityId gridId, const RangeSubscription& subscription)
 {
-    removeFormula(cell);
-    Node& node = nodes_[cell];
+    auto& subscriptions = rangeSubscriptions_[gridId];
+    const auto same = [&subscription](const RangeSubscription& existing) {
+        return existing.consumerCol == subscription.consumerCol && existing.ref.kind == subscription.ref.kind
+            && existing.ref.tableId == subscription.ref.tableId && existing.ref.startRowId == subscription.ref.startRowId
+            && existing.ref.startColId == subscription.ref.startColId && existing.ref.endRowId == subscription.ref.endRowId
+            && existing.ref.endColId == subscription.ref.endColId && existing.ref.includeBands == subscription.ref.includeBands;
+    };
+    if (std::find_if(subscriptions.begin(), subscriptions.end(), same) == subscriptions.end()) {
+        subscriptions.push_back(subscription);
+    }
+}
+
+void DependencyGraph::setFormula(const core::ColumnKey& column, const FormulaIr& ir)
+{
+    removeFormula(column);
+    Node& node = nodes_[column];
     node.isQueryTable = false;
     node.refs = ir.refs;
     node.customFunctions = ir.customFunctions;
-    if (const core::Grid* grid = locator_.gridById(cell.tableId)) {
-        node.rowPos = grid->rowPos(cell.rowId);
-    }
-    addDependencies(cell, node);
+    addDependencies(column, node);
 }
 
-void DependencyGraph::removeFormula(const core::CellKey& cell)
+void DependencyGraph::forgetConsumer(const core::ColumnKey& consumer)
 {
-    const auto it = nodes_.find(cell);
-    if (it == nodes_.end()) {
-        return;
+    const auto columnGone = [&consumer](const ColRelativeSub& sub) { return sub.consumerCol == consumer; };
+    for (auto& [column, subs] : colRelDependents_) {
+        std::erase_if(subs, columnGone);
     }
-    // Every index entry this node owns is listed on the node, so removal
-    // costs only its own dependencies.
-    const Node node = std::move(it->second);
-    nodes_.erase(it);
-    const auto drop = [](auto& index, const auto& mapKey, const core::CellKey& consumer) {
-        const auto found = index.find(mapKey);
-        if (found == index.end()) {
-            return;
-        }
-        eraseValue(found->second, consumer);
-        if (found->second.empty()) {
-            index.erase(found);
+    const auto rangeGone = [&consumer](const RangeSubscription& sub) { return sub.consumerCol == consumer; };
+    for (auto& [grid, subs] : rangeSubscriptions_) {
+        std::erase_if(subs, rangeGone);
+    }
+    const auto drop = [&consumer](auto& index) {
+        for (auto it = index.begin(); it != index.end();) {
+            std::erase(it->second, consumer);
+            it = it->second.empty() ? index.erase(it) : std::next(it);
         }
     };
-    for (const auto& target : node.points) {
-        drop(pointDependents_, target, cell);
+    drop(absCellDependents_);
+    drop(gridDependents_);
+    drop(customFnDependents_);
+    for (auto it = colRelDependents_.begin(); it != colRelDependents_.end();) {
+        it = it->second.empty() ? colRelDependents_.erase(it) : std::next(it);
     }
-    for (const auto& gridId : node.areas) {
-        drop(rangeDependents_, gridId, cell);
-    }
-    for (const auto& gridId : node.grids) {
-        drop(gridDependents_, gridId, cell);
-    }
-    for (const auto& name : node.customFunctions) {
-        drop(customFunctionDependents_, name, cell);
+    for (auto it = rangeSubscriptions_.begin(); it != rangeSubscriptions_.end();) {
+        it = it->second.empty() ? rangeSubscriptions_.erase(it) : std::next(it);
     }
 }
 
-bool DependencyGraph::hasFormula(const core::CellKey& cell) const
+void DependencyGraph::removeFormula(const core::ColumnKey& column)
 {
-    const auto it = nodes_.find(cell);
+    if (nodes_.erase(column) == 0) {
+        return;
+    }
+    forgetConsumer(column);
+}
+
+bool DependencyGraph::hasFormula(const core::ColumnKey& column) const
+{
+    const auto it = nodes_.find(column);
     return it != nodes_.end() && !it->second.isQueryTable;
 }
 
-bool DependencyGraph::isQueryTable(const core::CellKey& key) const
+const DependencyGraph::Node* DependencyGraph::node(const core::ColumnKey& column) const
 {
-    const auto it = nodes_.find(key);
-    return it != nodes_.end() && it->second.isQueryTable;
+    const auto it = nodes_.find(column);
+    return it == nodes_.end() ? nullptr : &it->second;
 }
 
 void DependencyGraph::setQueryTable(core::EntityId queryTableId, const std::vector<GridColumnRef>& sources)
 {
-    removeFormula(queryTableNode(queryTableId));
-    const core::CellKey key = queryTableNode(queryTableId);
+    const core::ColumnKey key = queryTableNode(queryTableId);
+    removeFormula(key);
     Node& node = nodes_[key];
     node.isQueryTable = true;
-    for (const auto& source : sources) {
-        RefSlot ref;
-        ref.kind = RefSlot::Kind::ColRange;
-        ref.includeBands = true;
-        ref.tableId = source.gridId;
-        ref.startColId = source.colId;
-        ref.endColId = source.colId;
-        node.refs.push_back(ref);
-    }
+    node.sources = sources;
     addDependencies(key, node);
 }
 
@@ -188,114 +193,39 @@ void DependencyGraph::removeQueryTable(core::EntityId queryTableId)
     removeFormula(queryTableNode(queryTableId));
 }
 
-void DependencyGraph::refreshGrid(core::EntityId)
-{
-    // Small areas are tracked as exact points, so every node has to be
-    // re-subscribed once rows or columns moved. The reverse indices are
-    // keyed by consumer, which makes a full rebuild the simplest correct way.
-    std::unordered_map<core::CellKey, Node, core::CellKey::Hash> nodes;
-    nodes.swap(nodes_);
-    pointDependents_.clear();
-    rangeDependents_.clear();
-    gridDependents_.clear();
-    customFunctionDependents_.clear();
-    for (auto& [key, node] : nodes) {
-        Node fresh;
-        fresh.isQueryTable = node.isQueryTable;
-        fresh.refs = std::move(node.refs);
-        fresh.customFunctions = std::move(node.customFunctions);
-        if (!fresh.isQueryTable) {
-            if (const core::Grid* grid = locator_.gridById(key.tableId)) {
-                fresh.rowPos = grid->rowPos(key.rowId);
-            }
-        }
-        addDependencies(key, fresh);
-        nodes_.emplace(key, std::move(fresh));
-    }
-}
-
 void DependencyGraph::removeGrid(core::EntityId gridId)
 {
-    // Only the grid's own nodes go. The cells that read it stay, with a
+    // Only the grid's own nodes go. The columns that read it stay, with a
     // reference nothing can resolve: they still have to be told about the
-    // loss, and they keep watching in case the reference is repaired.
-    std::vector<core::CellKey> doomed;
+    // loss, and they keep watching in case the grid comes back.
+    std::vector<core::ColumnKey> doomed;
     for (const auto& [key, node] : nodes_) {
         if (key.tableId == gridId) {
             doomed.push_back(key);
         }
     }
-    for (const auto& key : doomed) {
+    for (const core::ColumnKey& key : doomed) {
         removeFormula(key);
     }
 }
 
-std::vector<core::CellKey> DependencyGraph::dependentsAtPosition(core::EntityId gridId, int rowPos, int colPos) const
-{
-    std::vector<core::CellKey> out;
-    const core::Grid* grid = locator_.gridById(gridId);
-    if (grid == nullptr) {
-        return out;
-    }
-    if (const auto it = pointDependents_.find(core::CellKey{gridId, grid->rowIdAt(rowPos), grid->colIdAt(colPos)});
-        it != pointDependents_.end()) {
-        out = it->second;
-    }
-    const auto subscribers = rangeDependents_.find(gridId);
-    if (subscribers != rangeDependents_.end()) {
-        for (const auto& consumer : subscribers->second) {
-            if (std::find(out.begin(), out.end(), consumer) != out.end()) {
-                continue;
-            }
-            const auto it = nodes_.find(consumer);
-            if (it == nodes_.end()) {
-                continue;
-            }
-            for (const auto& ref : it->second.refs) {
-                // A query table reading "every column" covers the whole grid.
-                const bool wholeGrid = ref.kind == RefSlot::Kind::ColRange && ref.startColId == core::kInvalidId;
-                const auto bounds = wholeGrid ? std::nullopt : FormulaCompiler::resolveReference(*grid, ref, it->second.rowPos);
-                const bool covered = wholeGrid
-                    || (bounds.has_value() && !bounds->isEmpty() && rowPos >= bounds->row1 && rowPos <= bounds->row2
-                        && colPos >= bounds->col1 && colPos <= bounds->col2);
-                if (covered) {
-                    out.push_back(consumer);
-                    break;
-                }
-            }
-        }
-    }
-    return out;
-}
-
-std::vector<core::CellKey> DependencyGraph::dependentsOf(const core::CellKey& cell) const
-{
-    const core::Grid* grid = locator_.gridById(cell.tableId);
-    if (grid == nullptr) {
-        return {};
-    }
-    const int rowPos = grid->rowPos(cell.rowId);
-    const int colPos = grid->colPos(cell.colId);
-    return rowPos >= 0 && colPos >= 0 ? dependentsAtPosition(cell.tableId, rowPos, colPos) : std::vector<core::CellKey>{};
-}
-
-std::vector<core::CellKey> DependencyGraph::dependentsOfGrid(core::EntityId gridId) const
+std::vector<core::ColumnKey> DependencyGraph::dependentsOfGrid(core::EntityId gridId) const
 {
     const auto it = gridDependents_.find(gridId);
-    return it == gridDependents_.end() ? std::vector<core::CellKey>{} : it->second;
+    return it == gridDependents_.end() ? std::vector<core::ColumnKey>{} : it->second;
 }
 
-std::vector<core::CellKey> DependencyGraph::dependentsOfCustomFunction(std::string_view name) const
+std::vector<core::ColumnKey> DependencyGraph::dependentsOfCustomFunction(std::string_view name) const
 {
-    const auto it = customFunctionDependents_.find(std::string(name));
-    return it == customFunctionDependents_.end() ? std::vector<core::CellKey>{} : it->second;
+    const auto it = customFnDependents_.find(std::string(name));
+    return it == customFnDependents_.end() ? std::vector<core::ColumnKey>{} : it->second;
 }
 
-std::vector<core::CellKey> DependencyGraph::formulaCells(core::EntityId gridId) const
+std::vector<core::ColumnKey> DependencyGraph::formulaColumns(core::EntityId tableId) const
 {
-    std::vector<core::CellKey> out;
+    std::vector<core::ColumnKey> out;
     for (const auto& [key, node] : nodes_) {
-        if (!node.isQueryTable && (gridId == core::kInvalidId || key.tableId == gridId)) {
+        if (!node.isQueryTable && (tableId == core::kInvalidId || key.tableId == tableId)) {
             out.push_back(key);
         }
     }
@@ -311,6 +241,85 @@ std::vector<core::EntityId> DependencyGraph::queryTables() const
         }
     }
     return out;
+}
+
+std::vector<core::EntityId> DependencyGraph::queryTablesReading(core::EntityId gridId) const
+{
+    std::vector<core::EntityId> out;
+    for (const auto& [key, node] : nodes_) {
+        if (!node.isQueryTable) {
+            continue;
+        }
+        for (const GridColumnRef& source : node.sources) {
+            if (source.gridId == gridId) {
+                out.push_back(key.tableId);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+void DependencyGraph::rowDependents(const core::Grid& grid, int rowPos, int colPos, std::vector<core::CellKey>& out) const
+{
+    // Header and footer cells are never read through a relative reference.
+    if (!grid.isBodyRow(rowPos) || colPos < 0 || colPos >= grid.colCount()) {
+        return;
+    }
+    const auto it = colRelDependents_.find(core::ColumnKey{grid.id(), grid.colIdAt(colPos)});
+    if (it == colRelDependents_.end()) {
+        return;
+    }
+    // The subscriber of "B$1" at data row i reads data row i - 1: a change of
+    // data row j reaches it at j + 1.
+    const int index = rowPos - grid.firstBodyRow();
+    for (const ColRelativeSub& sub : it->second) {
+        const int target = index - sub.rowDelta;
+        if (target < 0 || target >= grid.bodyRowCount()) {
+            continue;
+        }
+        out.push_back(core::CellKey{grid.id(), grid.rowIdAt(grid.firstBodyRow() + target), sub.consumerCol.colId});
+    }
+}
+
+void DependencyGraph::columnDependents(const core::Grid& grid, int rowPos, int colPos,
+    std::vector<core::ColumnKey>& out) const
+{
+    if (rowPos >= 0 && rowPos < grid.rowCount() && colPos >= 0 && colPos < grid.colCount()) {
+        if (const auto it = absCellDependents_.find(core::CellKey{grid.id(), grid.rowIdAt(rowPos), grid.colIdAt(colPos)});
+            it != absCellDependents_.end()) {
+            for (const core::ColumnKey& consumer : it->second) {
+                pushUnique(out, consumer);
+            }
+        }
+    }
+
+    // A query table is a node of its own: every reader counts as its dependent.
+    if (grid.isQueryTable()) {
+        if (const auto it = gridDependents_.find(grid.id()); it != gridDependents_.end()) {
+            for (const core::ColumnKey& consumer : it->second) {
+                pushUnique(out, consumer);
+            }
+        }
+        return;
+    }
+
+    const auto subscribers = rangeSubscriptions_.find(grid.id());
+    if (subscribers == rangeSubscriptions_.end()) {
+        return;
+    }
+    for (const RangeSubscription& subscription : subscribers->second) {
+        const RefSlot& ref = subscription.ref;
+        const bool wholeGrid = ref.kind == RefSlot::Kind::ColRange && ref.startColId == core::kInvalidId;
+        const bool covered = wholeGrid || ([&] {
+            const auto bounds = FormulaCompiler::resolveReference(grid, ref, grid.firstBodyRow());
+            return bounds.has_value() && rowPos >= bounds->row1 && rowPos <= bounds->row2
+                && colPos >= bounds->col1 && colPos <= bounds->col2;
+        })();
+        if (covered) {
+            pushUnique(out, subscription.consumerCol);
+        }
+    }
 }
 
 } // namespace ousia::formula

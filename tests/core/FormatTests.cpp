@@ -34,15 +34,30 @@ TEST_CASE("Cell values compare exactly and carry errors", "[core][value]")
     CHECK(errorCodeFromLabel("#NOPE!") == ErrorCode::None);
     CHECK(errorCodeFromLabel("#VALUE!: detail") == ErrorCode::None);
 
+    // A cell holds a value, and a style and a format: a formula is a property
+    // of its column (doc 04 section 2.1), never of a cell.
     Cell cell;
     CHECK(cell.isBlank());
-    CHECK(cell.effectiveValue().isEmpty());
+    CHECK(cell.value.isEmpty());
     cell.value = CellValue::text("x");
     CHECK_FALSE(cell.isBlank());
-    CHECK_FALSE(cell.isFormula());
     cell.value = CellValue{}; // back to empty
+    CHECK(cell.isBlank());
     cell.value = CellValue::error(ErrorCode::None); // type Error with code 0
-    CHECK_FALSE(cell.isFormula());
+    CHECK(cell.value.type() == CellValueType::Error);
+    CHECK_FALSE(cell.isBlank());
+    cell.value = CellValue{};
+    cell.styleId = 3;
+    CHECK_FALSE(cell.isBlank()); // a style alone keeps the cell
+    cell.styleId = 0;
+    cell.formatId = 2;
+    CHECK_FALSE(cell.isBlank());
+    cell.formatId = 0;
+    cell.controlJson = "{}";
+    CHECK_FALSE(cell.isBlank());
+    cell.controlJson.clear();
+    CHECK(cell.isBlank());
+    CHECK(cell == Cell{});
 }
 
 TEST_CASE("Input parsing follows the automatic rules", "[core][input]")

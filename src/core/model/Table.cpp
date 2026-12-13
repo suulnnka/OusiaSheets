@@ -1,5 +1,6 @@
 #include "core/model/Table.h"
 
+#include "core/model/Document.h" // CellKey
 #include "core/util/ColumnLabel.h"
 #include "core/util/Text.h"
 
@@ -220,6 +221,11 @@ bool Table::isColHidden(int colPos) const
     return colPos >= 0 && colPos < colCount() && cols[static_cast<std::size_t>(colPos)].hidden;
 }
 
+bool Table::isFormulaColumn(int colPos) const
+{
+    return colPos >= 0 && colPos < colCount() && cols[static_cast<std::size_t>(colPos)].isFormula();
+}
+
 bool Table::hasCell(int rowPos, int colPos) const
 {
     if (rowPos < 0 || rowPos >= rowCount() || colPos < 0 || colPos >= colCount()) {
@@ -235,7 +241,7 @@ const CellValue& Table::valueAt(int rowPos, int colPos) const
     }
     const auto& cells = rows[static_cast<std::size_t>(rowPos)].cells;
     const auto it = cells.find(cols[static_cast<std::size_t>(colPos)].id);
-    return it == cells.end() ? emptyValue() : it->second.effectiveValue();
+    return it == cells.end() ? emptyValue() : it->second.value;
 }
 
 std::int32_t Table::formatIdAt(int rowPos, int colPos) const
@@ -262,6 +268,17 @@ const Cell* Table::cell(EntityId rowId, EntityId colId) const
 Cell* Table::cell(EntityId rowId, EntityId colId)
 {
     return const_cast<Cell*>(static_cast<const Table*>(this)->cell(rowId, colId));
+}
+
+const Table::Column* Table::column(EntityId colId) const
+{
+    const int pos = colPos(colId);
+    return pos < 0 ? nullptr : &cols[static_cast<std::size_t>(pos)];
+}
+
+Table::Column* Table::column(EntityId colId)
+{
+    return const_cast<Column*>(static_cast<const Table*>(this)->column(colId));
 }
 
 Cell& Table::cellOrCreate(EntityId rowId, EntityId colId)
@@ -296,6 +313,26 @@ void Table::eraseCell(EntityId rowId, EntityId colId)
     if (pos >= 0) {
         rows[static_cast<std::size_t>(pos)].cells.erase(colId);
     }
+}
+
+std::vector<CellKey> Table::clearColumnValues(EntityId colId)
+{
+    std::vector<CellKey> emptied;
+    for (Row& row : rows) {
+        if (!isBodyRow(rowPos(row.id))) {
+            continue; // header and footer cells keep their literal values
+        }
+        const auto it = row.cells.find(colId);
+        if (it == row.cells.end() || it->second.value.isEmpty()) {
+            continue;
+        }
+        it->second.value = CellValue{};
+        if (it->second.isBlank()) {
+            row.cells.erase(it);
+        }
+        emptied.push_back(CellKey{id(), row.id, colId});
+    }
+    return emptied;
 }
 
 std::unique_ptr<CanvasObject> Table::clone() const
@@ -354,8 +391,7 @@ EntityId Table::columnByTitle(std::string_view title) const
     const EntityId headerRow = rowIdAt(headerRows() - 1);
     for (const auto& column : cols) {
         const Cell* header = cell(headerRow, column.id);
-        if (header != nullptr && header->effectiveValue().type() == CellValueType::String
-            && header->effectiveValue().text() == title) {
+        if (header != nullptr && header->value.type() == CellValueType::String && header->value.text() == title) {
             return column.id;
         }
     }

@@ -75,8 +75,9 @@ public:
     void zoomToFit();
 
     // ---- the selection, through commands -------------------------------------------------
-    // Stores *text* in a cell the way typing it there would: a value, or a
-    // formula when it starts with "=". False when the session refused it.
+    // Stores *text* in a cell the way typing it there would: a value. False
+    // when the session refused it — a data row of a formula column, whose
+    // value the column's formula computes.
     bool commitCellText(core::EntityId tableId, int row, int col, const QString& text);
     // Every cell of the active table.
     void selectAll();
@@ -87,6 +88,15 @@ public:
 
     // Ends an edit in progress: keeps the text when *commit*, drops it otherwise. Does nothing otherwise.
     void finishEditing(bool commit);
+
+    // ---- column formulas -----------------------------------------------------------------
+    // A formula is a property of the column (doc 04 section 2.1). Opens the
+    // floating editor for the formula of column *col* of the table *tableId*;
+    // its preview computes the data row *row* (the first one when *row* is
+    // not a data row).
+    void editColumnFormula(core::EntityId tableId, int col, int row = -1);
+    // Makes the column a data column again.
+    void clearColumnFormula(core::EntityId tableId, int col);
 
 signals:
     void selectionChanged(const SelectionState& selection);

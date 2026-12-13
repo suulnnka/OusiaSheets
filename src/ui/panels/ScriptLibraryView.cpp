@@ -96,20 +96,24 @@ QStringList exportedFunctionNames(const QString& source)
     return names;
 }
 
-// "表名 B3" of a formula cell, or "" when the table is gone.
-QString describeCell(app::DocumentSession& session, const core::CellKey& key)
+// "表名 列 B（标题）" of a formula column, or "" when the table is gone.
+QString describeColumn(app::DocumentSession& session, const core::ColumnKey& key)
 {
     const core::Table* table = session.model().tableById(key.tableId);
     if (table == nullptr) {
         return QString();
     }
-    const int row = table->rowPos(key.rowId);
     const int col = table->colPos(key.colId);
-    if (row < 0 || col < 0) {
+    if (col < 0) {
         return QString::fromStdString(table->name());
     }
-    return QString("%1 %2%3").arg(QString::fromStdString(table->name()),
-        QString::fromStdString(core::columnLabel(col)), QString::number(row + 1));
+    QString text = QString("%1 列 %2").arg(QString::fromStdString(table->name()),
+        QString::fromStdString(core::columnLabel(col)));
+    const std::string title = table->columnTitle(col);
+    if (!title.empty()) {
+        text += QString::fromUtf8("（") + QString::fromStdString(title) + QString::fromUtf8("）");
+    }
+    return text;
 }
 
 // Cell position of a dependents entry: the caller turns it into a selection.
@@ -495,19 +499,19 @@ static void refreshDependents(ScriptLibraryView* view)
     s.dependentsList->clear();
     for (const QString& name : s.editedNames) {
         const std::string functionName = name.toStdString();
-        for (const core::CellKey& key : ses(view).formulas().dependentsOfCustomFunction(functionName)) {
-            const QString text = describeCell(ses(view), key);
+        for (const core::ColumnKey& key : ses(view).formulas().dependentsOfCustomFunction(functionName)) {
+            const QString text = describeColumn(ses(view), key);
             if (text.isEmpty()) {
                 continue;
             }
             auto* item = new QListWidgetItem(QString("%1 调用 %2").arg(text, name), s.dependentsList);
-            // Where the cell lives: the canvas selects it on a double click.
+            // Where the column lives: the canvas selects its first data row
+            // on a double click.
             if (const core::Table* table = ses(view).model().tableById(key.tableId)) {
-                const int row = table->rowPos(key.rowId);
                 const int col = table->colPos(key.colId);
-                if (row >= 0 && col >= 0) {
+                if (col >= 0) {
                     item->setData(Qt::UserRole, static_cast<qint64>(key.tableId));
-                    item->setData(Qt::UserRole + 1, row);
+                    item->setData(Qt::UserRole + 1, table->firstBodyRow());
                     item->setData(Qt::UserRole + 2, col);
                 }
             }

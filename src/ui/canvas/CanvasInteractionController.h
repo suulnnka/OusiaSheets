@@ -12,6 +12,7 @@
 #include <QPointF>
 #include <QString>
 
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -96,6 +97,23 @@ public:
     // Floating editors follow the viewport (scroll, zoom).
     void repositionEditors();
 
+    // ---- column formulas --------------------------------------------------------------
+    // A formula is a property of the column (doc 04 section 2.1): there is no
+    // formula of a single cell to edit. These take the column *col* of the
+    // table *tableId*, by position.
+    // Opens the floating column formula editor, computing its preview for the
+    // data row *row* (the first data row when *row* is not one). *typed* is
+    // formula text the user already typed, in place of what the column has.
+    void editColumnFormula(core::EntityId tableId, int col, int row = -1, const QString& typed = {});
+    // Makes the column a data column again.
+    void clearColumnFormula(core::EntityId tableId, int col);
+    // Replaces the yes/no dialog of the editor — the one asking whether a
+    // column that holds typed data may become a formula column.
+    void setConfirmationHandler(std::function<bool(const QString& title, const QString& text)> handler)
+    {
+        confirm_ = std::move(handler);
+    }
+
 signals:
     void selectionChanged(const SelectionState& selection);
     void editStateChanged(bool editing);
@@ -141,6 +159,11 @@ private:
         CellRange filled{0, 0, 0, 0};
         // PickingFormulaRef
         TableGraphicsItem* pickItem = nullptr;
+        // A column strip was pressed rather than a cell: the pick is a
+        // column (or several, when the pointer moves on), from pickCol to
+        // anchorCol.
+        bool pickColumn = false;
+        int pickCol = -1;
         // SliderDragging
         core::EntityId sliderTable = core::kInvalidId;
         int sliderRow = -1;
@@ -177,13 +200,20 @@ private:
     // ---- editing ------------------------------------------------------------------------
     enum class EditTarget { None, Cell, TextBox };
     void ensureInlineEditor();
+    void ensureFormulaEditor();
     void startCellEdit(int row, int col, const QString& initial, bool selectAllText);
-    void startFormulaEdit(int row, int col, const QString& source);
+    // The column formula editor for the column of the cell (row, col) of the
+    // active table; *typed* is formula text in place of the column's own.
+    void startFormulaEdit(int row, int col, const QString& typed);
     void startTextBoxEdit(CanvasObjectItem* item);
     void startTitleEdit(TableGraphicsItem* item);
     void commitInlineText(const QString& text);
     void commitTextBoxText(const QString& text);
-    void storeFormula(const core::CellKey& key, const QString& source);
+    // Stores *source* as the formula of the column — an empty one clears it —
+    // asking first when the column holds typed data the formula replaces.
+    void storeColumnFormula(const core::ColumnKey& column, const QString& source);
+    // Where the column formula editor opens on the viewport.
+    QRectF formulaAnchor() const;
     void closeInline();
     void closeFormula();
     void setEditingState(bool editing);
@@ -206,6 +236,8 @@ private:
     core::EntityId titleEditId_ = core::kInvalidId;
     bool titleActive_ = false;
     std::vector<ReferenceHighlight> highlights_;
+    // Asks the user a yes/no question: a message box unless replaced.
+    std::function<bool(const QString& title, const QString& text)> confirm_;
 
     InlineCellEditor* inline_ = nullptr;
     FormulaPopupEditor* formula_ = nullptr;

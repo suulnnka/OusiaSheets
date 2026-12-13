@@ -15,8 +15,8 @@
 //   only binds lexically, hence the `var X = class X` form below).
 // - `__rangeValues(view)` yields the flat row-major cell values of a view
 //   (errors as FormulaError values, blanks as null); `__cellRow`/`__cellCol`
-//   report where the formula lives. They are installed after this script, so
-//   they may only be called lazily.
+//   report the data row and the column the formula is computed for. They are
+//   installed after this script, so they may only be called lazily.
 // - `__iferror` / `__iferr` / `__iserror` / `__iserr` / `__ifna` / `__isna`
 //   are emitted by the transpiler for the IFERROR family; the ordinary
 //   IFERROR… functions below serve direct calls from user modules.
@@ -1398,6 +1398,13 @@ function COLS(x) {
     return Array.isArray(x[0]) ? x[0].length : 1;
   }
   __throwError("#VALUE!", "COLS 需要区域或数组参数");
+}
+
+// ALL(B:B) never gets here: the transpiler turns it into a whole-column
+// reference that keeps the header and footer rows. Whatever does was not a
+// whole-column reference.
+function ALL(x) {
+  __throwError("#VALUE!", "ALL 只接受整列区域，如 ALL(B:B)");
 }
 
 // ---------------------------------------------------------------------------

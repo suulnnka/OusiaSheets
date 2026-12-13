@@ -16,7 +16,10 @@ enum class CellValueType : std::int8_t {
     Boolean = 3,
     DateTime = 4, // milliseconds since the Unix epoch (UTC)
     Duration = 5, // milliseconds
-    Formula = 6,  // marker: the cell's content is a formula, see Cell
+    // Storage marker (cells.value_type = 6): the row holds the cached result
+    // of a formula column's data row. No in-memory value ever carries it —
+    // such a cell simply holds its result.
+    Computed = 6,
     Error = 7,
     Json = 8, // raw JSON text of an object/array
 };
@@ -36,8 +39,6 @@ public:
     static CellValue durationMs(double ms);
     static CellValue json(std::string jsonText);
     static CellValue error(ErrorCode code, std::string message = {});
-    // Marker for a cell whose content is a formula (see Cell).
-    static CellValue formula();
 
     CellValueType type() const { return type_; }
     bool isEmpty() const { return type_ == CellValueType::Empty; }

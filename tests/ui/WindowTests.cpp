@@ -17,6 +17,7 @@
 #include "ui/TableGraphicsItem.h"
 #include "ui/canvas/CanvasArea.h"
 #include "ui/canvas/CanvasScene.h"
+#include "ui/canvas/FormulaPopupEditor.h"
 
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -207,8 +208,6 @@ struct Window {
         put(table, 3, 2, "8100");
         put(table, 4, 2, "8600");
         put(table, 5, 0, "合计");
-        put(table, 5, 1, "=SUM(B2:B5)");
-        put(table, 5, 2, "=SUM(C2:C5)");
         summaryId = table;
         REQUIRE(session.execute(std::make_unique<app::RenameObjectCommand>(summaryId, "月度汇总")));
         // The totals are the table's footer row.
@@ -217,6 +216,16 @@ struct Window {
         totals.cells = CellRange{5, 0, 5, 2};
         window->canvas().setSelection(totals);
         trigger("toFooterRows");
+        // A footer row takes no formula (doc 01 section 5): its totals are values.
+        put(table, 5, 1, "48200");
+        put(table, 5, 2, "31400");
+        // What a month leaves is a formula of its column: every data row of
+        // the column is computed from the row it is in.
+        REQUIRE(session.execute(std::make_unique<app::InsertColumnsCommand>(table, 3, 1)));
+        put(table, 0, 3, "结余");
+        REQUIRE(session.execute(std::make_unique<app::SetColumnFormulaCommand>(
+            ColumnKey{table, session.model().tableById(table)->colIdAt(3)}, "收入 - 支出")));
+        put(table, 5, 3, "16800");
 
         // The chart reads the months, the totals left out.
         SelectionState data;
@@ -334,22 +343,31 @@ TEST_CASE("Typing on the canvas reaches the document, the summary bar and the un
     CHECK(w.textAt(table, 2, 1) == "1350");
 }
 
-TEST_CASE("A formula typed into a cell computes and its references highlight", "[ui][window]")
+TEST_CASE("A formula typed into a data cell becomes the formula of its column", "[ui][window]")
 {
     Window w;
     const EntityId table = w.starterId();
     w.put(table, 1, 1, "2");
     w.put(table, 2, 1, "3");
-    w.clickCell(table, 3, 1);
+    // "=" in a cell of column C opens the column formula editor there.
+    w.clickCell(table, 3, 2);
     w.type("=");
+    w.process();
+    CHECK(w.window->canvas().isEditing());
     w.type("SUM(B2:B3) * 2");
     w.key(Qt::Key_Return);
     w.process();
     const Table& grid = *w.session.model().tableById(table);
-    const Cell* formula = grid.cell(grid.rowIdAt(3), grid.colIdAt(1));
-    REQUIRE(formula != nullptr);
-    CHECK(formula->formula == "SUM(B2:B3) * 2");
-    CHECK(w.textAt(table, 3, 1) == "10");
+    CHECK(grid.cols[2].formulaSource == "SUM(B2:B3) * 2");
+    // Every data row of the column shows what the formula computes.
+    CHECK(w.textAt(table, 3, 2) == "10");
+    CHECK(w.textAt(table, 1, 2) == "10");
+    CHECK(w.textAt(table, 5, 2) == "10");
+    CHECK_FALSE(w.window->canvas().isEditing());
+    // The data rows of the column are the formula's: undo takes it back to a data column.
+    REQUIRE(w.session.undo());
+    CHECK_FALSE(grid.cols[2].isFormula());
+    CHECK(w.textAt(table, 3, 2).empty());
     // The bold toggle acts on the current cell.
     w.window->canvas().focusCell(table, 4, 1);
     w.process();
@@ -603,6 +621,10 @@ TEST_CASE("The window shows the document of the mockups", "[ui][window][pictures
     REQUIRE(w.summaryId != kInvalidId);
     CHECK(w.textAt(w.summaryId, 5, 1) == "48200");
     CHECK(w.textAt(w.summaryId, 5, 2) == "31400");
+    // The balance column is computed, row by row; its footer cell is a value.
+    CHECK(w.textAt(w.summaryId, 1, 3) == "3300");
+    CHECK(w.textAt(w.summaryId, 4, 3) == "5100");
+    CHECK(w.textAt(w.summaryId, 5, 3) == "16800");
     REQUIRE(w.objects<Chart>().size() == 1);
     // The schema the workbench queries follows the document without being asked to.
     std::vector<std::string> queryable;
@@ -624,9 +646,15 @@ TEST_CASE("The window shows the document of the mockups", "[ui][window][pictures
     w.trigger("zoomFit");
     w.shot("01b-fit");
 
-    // The formula editor over a formula cell.
-    w.clickCell(w.summaryId, 5, 1, Qt::NoModifier);
+    // The column formula editor, opened on a data row of the balance column.
+    w.clickCell(w.summaryId, 1, 3, Qt::NoModifier);
     w.key(Qt::Key_F2);
+    {
+        const auto* editor = w.window->findChild<ousia::ui::FormulaPopupEditor*>("formulaEditor");
+        REQUIRE(editor != nullptr);
+        CHECK(editor->isEditing());
+        CHECK(editor->source() == QString::fromUtf8("收入 - 支出"));
+    }
     w.shot("02-formula-editor");
     w.key(Qt::Key_Escape);
 

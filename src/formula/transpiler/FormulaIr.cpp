@@ -9,63 +9,69 @@ core::EntityId readId(const core::Json& json, std::string_view key)
     return static_cast<core::EntityId>(json[key].toInt());
 }
 
+void writeId(core::Json& json, const char* key, core::EntityId id)
+{
+    json[key] = static_cast<std::int64_t>(id);
+}
+
+const char* kindName(RefSlot::Kind kind)
+{
+    switch (kind) {
+    case RefSlot::Kind::ColRel: return "col_rel";
+    case RefSlot::Kind::CellAbs: return "cell_abs";
+    case RefSlot::Kind::RangeAbs: return "range_abs";
+    case RefSlot::Kind::ColRange: return "col_range";
+    }
+    return "cell_abs";
+}
+
 } // namespace
 
-core::CellKey Location::cellKey(const core::DocumentModel& document) const
+core::ColumnKey Location::columnKey(const core::DocumentModel& document) const
 {
     const core::Grid* grid = document.gridById(tableId);
-    return core::CellKey{tableId, grid != nullptr ? grid->rowIdAt(rowPos) : core::kInvalidId,
-        grid != nullptr ? grid->colIdAt(colPos) : core::kInvalidId};
+    return core::ColumnKey{tableId, grid != nullptr ? grid->colIdAt(colPos) : core::kInvalidId};
 }
 
 core::Json RefSlot::toJson() const
 {
     core::Json json = core::Json::object();
     json["slot"] = slot;
+    json["kind"] = kindName(kind);
+    writeId(json, "table_id", tableId);
+    if (explicitTable) {
+        json["explicit_table"] = true;
+    }
+
     switch (kind) {
-    case Kind::Cell:
-        json["kind"] = "cell";
+    case Kind::ColRel:
+        // Field names as in doc 04 section 3.1.
+        writeId(json, "col_id", colId);
+        json["row_delta"] = rowDelta;
+        if (useHeaderName) {
+            json["use_header_name"] = true;
+        }
         break;
-    case Kind::Range:
-        json["kind"] = "range";
+    case Kind::CellAbs:
+        writeId(json, "row_id", rowId);
+        writeId(json, "col_id", colId);
+        break;
+    case Kind::RangeAbs:
+        writeId(json, "start_row_id", startRowId);
+        writeId(json, "start_col_id", startColId);
+        writeId(json, "end_row_id", endRowId);
+        writeId(json, "end_col_id", endColId);
         break;
     case Kind::ColRange:
-        json["kind"] = "col_range";
+        writeId(json, "start_col_id", startColId);
+        writeId(json, "end_col_id", endColId);
+        if (includeBands) {
+            json["include_bands"] = true;
+        }
+        if (useHeaderName) {
+            json["use_header_name"] = true;
+        }
         break;
-    case Kind::RowRange:
-        json["kind"] = "row_range";
-        break;
-    case Kind::TitleCell:
-        json["kind"] = "title_cell";
-        break;
-    case Kind::TitleRange:
-        json["kind"] = "title_range";
-        break;
-    }
-    json["table_id"] = static_cast<std::int64_t>(tableId);
-    json["explicit_table"] = explicitTable;
-
-    // Cell follows the field names of doc 04 section 3.1.
-    if (kind == Kind::Cell || kind == Kind::TitleCell) {
-        json["row_id"] = static_cast<std::int64_t>(startRowId);
-        json["col_id"] = static_cast<std::int64_t>(startColId);
-        json["lock_row"] = lockStartRow;
-        json["lock_col"] = lockStartCol;
-    } else {
-        json["start_row_id"] = static_cast<std::int64_t>(startRowId);
-        json["start_col_id"] = static_cast<std::int64_t>(startColId);
-        json["end_row_id"] = static_cast<std::int64_t>(endRowId);
-        json["end_col_id"] = static_cast<std::int64_t>(endColId);
-        json["lock_start_row"] = lockStartRow;
-        json["lock_start_col"] = lockStartCol;
-        json["lock_end_row"] = lockEndRow;
-        json["lock_end_col"] = lockEndCol;
-    }
-    if (kind == Kind::ColRange) {
-        json["include_bands"] = includeBands;
-    }
-    if (kind == Kind::TitleCell || kind == Kind::TitleRange) {
-        json["title"] = title;
     }
     return json;
 }
@@ -75,33 +81,23 @@ std::optional<RefSlot> RefSlot::fromJson(const core::Json& json, int slot)
     const std::string kind = json["kind"].toString();
     RefSlot ref;
     ref.slot = slot;
-    if (kind == "cell") ref.kind = Kind::Cell;
-    else if (kind == "range") ref.kind = Kind::Range;
+    if (kind == "col_rel") ref.kind = Kind::ColRel;
+    else if (kind == "cell_abs") ref.kind = Kind::CellAbs;
+    else if (kind == "range_abs") ref.kind = Kind::RangeAbs;
     else if (kind == "col_range") ref.kind = Kind::ColRange;
-    else if (kind == "row_range") ref.kind = Kind::RowRange;
-    else if (kind == "title_cell") ref.kind = Kind::TitleCell;
-    else if (kind == "title_range") ref.kind = Kind::TitleRange;
     else return std::nullopt;
 
     ref.tableId = readId(json, "table_id");
     ref.explicitTable = json["explicit_table"].toBool(false);
-    ref.title = json["title"].toString();
+    ref.useHeaderName = json["use_header_name"].toBool(false);
     ref.includeBands = json["include_bands"].toBool(false);
-    if (ref.kind == Kind::Cell || ref.kind == Kind::TitleCell) {
-        ref.startRowId = readId(json, "row_id");
-        ref.startColId = readId(json, "col_id");
-        ref.lockStartRow = json["lock_row"].toBool(false);
-        ref.lockStartCol = json["lock_col"].toBool(false);
-    } else {
-        ref.startRowId = readId(json, "start_row_id");
-        ref.startColId = readId(json, "start_col_id");
-        ref.endRowId = readId(json, "end_row_id");
-        ref.endColId = readId(json, "end_col_id");
-        ref.lockStartRow = json["lock_start_row"].toBool(false);
-        ref.lockStartCol = json["lock_start_col"].toBool(false);
-        ref.lockEndRow = json["lock_end_row"].toBool(false);
-        ref.lockEndCol = json["lock_end_col"].toBool(false);
-    }
+    ref.colId = readId(json, "col_id");
+    ref.rowId = readId(json, "row_id");
+    ref.startRowId = readId(json, "start_row_id");
+    ref.startColId = readId(json, "start_col_id");
+    ref.endRowId = readId(json, "end_row_id");
+    ref.endColId = readId(json, "end_col_id");
+    ref.rowDelta = static_cast<std::int32_t>(json["row_delta"].toInt());
     return ref;
 }
 
@@ -128,8 +124,8 @@ core::Json FormulaIr::toJson() const
 
 std::optional<FormulaIr> FormulaIr::fromJson(const core::Json& json)
 {
-    if (!json.isObject() || json["version"].toInt() > kVersion) {
-        return std::nullopt;
+    if (!json.isObject() || json["version"].toInt() != kVersion) {
+        return std::nullopt; // not a column formula IR: nothing can run it
     }
     FormulaIr ir;
     ir.blockMode = json["mode"].toString() == "block";

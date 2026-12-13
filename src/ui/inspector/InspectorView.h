@@ -24,9 +24,9 @@ public:
     ~InspectorView() override;
 
     // What is selected on the canvas. The format tab shows the panels that
-    // fit it: cells of a table -> 表格 / 单元格 / 文本 / 排列; a chart ->
-    // 图表 / 系列数据 / 排列; a text box -> 文本 / 排列; a shape or a picture
-    // -> 样式 / 排列; nothing -> the document panels.
+    // fit it: cells of a table -> 表格 / 列 / 单元格 / 文本 / 排列; a chart
+    // -> 图表 / 系列数据 / 排列; a text box -> 文本 / 排列; a shape or a
+    // picture -> 样式 / 排列; nothing -> the document panels.
     void setSelection(const SelectionState& selection);
 
 public slots:
@@ -39,6 +39,9 @@ signals:
     void selectionRequested(const SelectionState& selection);
     // Bring an object into view.
     void focusRequested(core::EntityId objectId);
+    // The formula of the column *col* of the table *tableId* is to be edited:
+    // the canvas opens its floating column formula editor.
+    void columnFormulaRequested(core::EntityId tableId, int col);
     // The entry points of the document panel.
     void scriptLibraryRequested();
     void sqlWorkbenchRequested();

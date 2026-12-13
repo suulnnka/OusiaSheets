@@ -466,4 +466,14 @@ void CanvasArea::finishEditing(bool commit)
     impl_->controller->finishEditing(commit);
 }
 
+void CanvasArea::editColumnFormula(core::EntityId tableId, int col, int row)
+{
+    impl_->controller->editColumnFormula(tableId, col, row);
+}
+
+void CanvasArea::clearColumnFormula(core::EntityId tableId, int col)
+{
+    impl_->controller->clearColumnFormula(tableId, col);
+}
+
 } // namespace ousia::ui

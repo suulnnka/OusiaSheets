@@ -39,6 +39,21 @@ struct CellKey {
     };
 };
 
+// Identity of one column of a table: where a formula lives (doc 04 section 2.1).
+struct ColumnKey {
+    EntityId tableId = kInvalidId;
+    EntityId colId = kInvalidId;
+
+    friend bool operator==(const ColumnKey&, const ColumnKey&) = default;
+
+    struct Hash {
+        std::size_t operator()(const ColumnKey& key) const noexcept
+        {
+            return std::hash<EntityId>{}(key.tableId) * 1315423911U ^ std::hash<EntityId>{}(key.colId);
+        }
+    };
+};
+
 // One user-defined ES module (custom_functions).
 struct CustomFunction {
     std::int64_t id = 0;
@@ -59,7 +74,7 @@ struct DocumentChangeEvent {
         CellsChanged,        // content/style/format of `cells` (and formula results)
         RowsChanged,         // `rowIds` were inserted or their record changed
         RowsRemoved,         // `rowIds` no longer exist
-        ColsChanged,
+        ColsChanged,         // `colIds` were inserted or their record changed (formula included)
         ColsRemoved,
         TableOptionsChanged, // bands, defaults, theme, sort/filter/conditional rules
         MergedRangesChanged,
@@ -79,6 +94,22 @@ struct DocumentChangeEvent {
         DocumentReloaded,    // everything was replaced: reset views and engines
     };
 
+    // What a RowsChanged event means for the rows it names. Every reader
+    // treats the rows the same (their record is current); only the formula
+    // engine cares about the difference, since new rows must be computed and
+    // the neighbours of a reordered row change.
+    enum class RowChange : std::uint8_t {
+        Record,    // height, flags or style changed, or the table was renumbered
+        Inserted,  // the rows are new to the table (or came back by undo)
+        Reordered, // the rows changed their place among the others
+    };
+
+    // What a ColsChanged event means for the columns it names.
+    enum class ColumnChange : std::uint8_t {
+        Record,   // width, flags or style changed, or the table was renumbered
+        Inserted, // the columns are new to the table (or came back by undo)
+    };
+
     Kind kind = Kind::ObjectChanged;
     EntityId sheetId = kInvalidId;
     // Owning object; the table id for the Rows*/Cols*/Table*/Merged*/Cells kinds.
@@ -88,6 +119,8 @@ struct DocumentChangeEvent {
     std::vector<EntityId> colIds;
     std::vector<std::int32_t> poolIds;
     std::string text;
+    RowChange rowChange = RowChange::Record;
+    ColumnChange colChange = ColumnChange::Record;
 
     static DocumentChangeEvent make(Kind kind, EntityId objectId = kInvalidId, EntityId sheetId = kInvalidId);
 };
@@ -138,7 +171,10 @@ public:
     DocumentModel& operator=(const DocumentModel&) = delete;
 
     // Schema version this build reads and writes (PRAGMA user_version).
-    static constexpr int kSchemaVersion = 1;
+    // Version 1 kept formulas on cells (cells.formula_source); version 2 moved
+    // them to the columns (table_cols.formula_source, doc 03 section 4).
+    static constexpr int kSchemaVersion = 2;
+    static constexpr int kCellFormulaSchemaVersion = 1;
 
     // ---- identity -------------------------------------------------------------------
     // Fresh id, never handed out before in this document.
@@ -209,7 +245,14 @@ public:
     void noteObject(EntityId objectId);
     void noteRow(EntityId tableId, EntityId rowId);
     void noteRows(EntityId tableId, const std::vector<EntityId>& rowIds);
+    // The same, for rows that were just inserted into the table or that
+    // changed their place (paths that build rows outside insertRows /
+    // moveRows, such as undo).
+    void noteRowsInserted(EntityId tableId, const std::vector<EntityId>& rowIds);
+    void noteRowsReordered(EntityId tableId, const std::vector<EntityId>& rowIds);
     void noteColumn(EntityId tableId, EntityId colId);
+    // For columns that were just inserted outside insertColumns (undo).
+    void noteColumnsInserted(EntityId tableId, const std::vector<EntityId>& colIds);
     void noteTableOptions(EntityId tableId);
 
     // ---- sheets ---------------------------------------------------------------------
@@ -273,6 +316,12 @@ public:
     void setSortRules(EntityId tableId, std::string json);
     void setFilterRules(EntityId tableId, std::string json);
     void setConditionalRules(EntityId tableId, std::string json);
+
+    // ---- column formulas ---------------------------------------------------------------
+    // Stores the formula of a column: *source* without the leading '=' and
+    // *ir*, the compiled references as JSON ("" when the source does not
+    // compile). An empty source makes the column a data column again.
+    void setColumnFormula(EntityId tableId, EntityId colId, std::string source, std::string ir);
 
     // ---- cells ----------------------------------------------------------------------
     // Writable cell, created when missing. The change is recorded up front.
@@ -344,6 +393,8 @@ private:
 
     void renumberSheetOrderKeys();
     static bool crossesBand(int startPos, int endPos, int headerCount, int footerCount, int totalCount);
+    void noteRowsAs(EntityId tableId, const std::vector<EntityId>& rowIds, DocumentChangeEvent::RowChange change);
+    void noteColumnsAs(EntityId tableId, const std::vector<EntityId>& colIds, DocumentChangeEvent::ColumnChange change);
 
     std::vector<Sheet> sheets_;
     StylePool styles_;

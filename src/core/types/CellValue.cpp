@@ -75,13 +75,6 @@ CellValue CellValue::error(ErrorCode code, std::string message)
     return out;
 }
 
-CellValue CellValue::formula()
-{
-    CellValue out;
-    out.type_ = CellValueType::Formula;
-    return out;
-}
-
 bool CellValue::isNumeric() const
 {
     switch (type_) {
@@ -129,7 +122,7 @@ std::string CellValue::toPlainString() const
     case CellValueType::Number:
     case CellValueType::DateTime:
     case CellValueType::Duration: return shortestNumber(number_);
-    case CellValueType::Formula: return {};
+    case CellValueType::Computed: return {};
     }
     return {};
 }

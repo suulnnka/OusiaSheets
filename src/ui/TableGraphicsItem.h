@@ -1,0 +1,179 @@
+#pragma once
+
+#include "core/model/Grid.h"
+#include "core/types/EntityId.h"
+#include "ui/Selection.h"
+
+#include <QGraphicsObject>
+#include <QPointF>
+#include <QRectF>
+
+#include <cstdint>
+
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace ousia::core {
+class DocumentModel;
+class QueryTable;
+class Table;
+} // namespace ousia::core
+
+namespace ousia::ui {
+
+// One table or query table on the canvas, painted as a single item (doc 02
+// section 3.2): a white rounded card holding the cell area, and — while the
+// table is active — its name, the strips with the column letters and row
+// numbers, and the handles that add rows and columns.
+//
+// Item coordinates: (0, 0) is the top-left corner of the cell area, which is
+// also what core::CanvasObject's bounds describe. The chrome lies above and
+// to the left of it, at negative coordinates; pos() is set from the model.
+//
+// The item reads the model; it never changes it. What a click means is
+// decided by the caller from hitTest().
+class TableGraphicsItem : public QGraphicsObject {
+    Q_OBJECT
+
+public:
+    // Sizes of the decorations of the active table, in item coordinates.
+    struct Chrome {
+        double titleHeight = 30.0;       // the row with the table name (0 when the table shows no title)
+        double axisHeight = 24.0;        // the strip with the column letters
+        double axisWidth = 44.0;         // the strip with the row numbers
+        double padding = 6.0;            // card margin around the cell area
+        double handleRadius = 11.0;      // the (●) move handle, centred on the card's top-left corner
+        double columnHandleWidth = 15.0; // [=] next to the last column
+        double columnHandleHeight = 34.0;
+        double rowHandleHeight = 15.0;   // [||] below the last row
+        double rowHandleWidth = 34.0;
+        double cornerHandleRadius = 7.5; // [○] next to both
+        double dividerTolerance = 5.0;   // how far from a boundary a click still resizes
+        double dropArrowSize = 12.0;     // the v at the right of a strip cell
+    };
+
+    enum class Zone : std::uint8_t {
+        None,
+        Cell,
+        ColumnAxis,
+        RowAxis,
+        Title,
+        MoveHandle,
+        ColumnDivider, // the boundary right of Hit::col, in the column strip
+        RowDivider,    // the boundary below Hit::row, in the row strip
+        AddColumnHandle,
+        AddRowHandle,
+        AddCornerHandle,
+        CardMargin,
+    };
+
+    // The control drawn inside a cell (PRD section 5), from the cell's controlJson.
+    enum class Control : std::uint8_t { None, Checkbox, Stars, StepperUp, StepperDown, Popup, Slider };
+
+    struct Hit {
+        Zone zone = Zone::None;
+        // The cell under the point (Zone::Cell); the row of a row strip cell
+        // and the column of a column strip cell; for a divider the row or
+        // column whose boundary it is.
+        int row = -1;
+        int col = -1;
+        Control control = Control::None;
+
+        bool isCell() const { return zone == Zone::Cell; }
+    };
+
+    TableGraphicsItem(const core::DocumentModel& document, core::Grid& grid, QGraphicsItem* parent = nullptr);
+    ~TableGraphicsItem() override;
+
+    const core::DocumentModel& document() const;
+    core::Grid& grid() const;
+    core::EntityId id() const { return grid_.id(); }
+    // The model object as a table; null for a query table.
+    core::Table* table() const;
+    core::QueryTable* queryTable() const;
+
+    // ---- state -------------------------------------------------------------------------
+    // Rows, columns, sizes, flags or the table options changed: rebuilds the
+    // geometry and repaints.
+    void syncGeometry();
+    // The table has the focus and shows its chrome; inactive tables are plain cards.
+    void setActive(bool active);
+    bool isActive() const;
+    // The selected cells of this table, drawn as a blue frame with a fill; unset clears it.
+    void setSelection(std::optional<CellRange> selection);
+    // Where the references of the formula being edited point.
+    void setReferenceHighlights(const std::vector<ReferenceHighlight>& highlights);
+    // Cells whose formula is still being computed show a small pulsing mark.
+    void setPendingCells(const std::vector<CellRange>& pending);
+
+    // ---- geometry ----------------------------------------------------------------------
+    const Chrome& chrome() const;
+
+    double rowTop(int row) const;    // top edge of the row; hidden rows have no height
+    double rowHeight(int row) const; // 0 for a hidden row, negative when out of range
+    double columnLeft(int col) const;
+    double columnWidth(int col) const;
+    bool isRowVisible(int row) const;
+    bool isColumnVisible(int col) const;
+    double contentWidth() const;  // over the visible columns
+    double contentHeight() const; // over the visible rows
+
+    QRectF cellAreaRect() const;
+    // The card: the cell area, its margin, the row of the name and — of an
+    // active table — the strips.
+    QRectF cardRect() const;
+    // The rectangle a cell occupies: a merged cell spans its whole range.
+    QRectF cellRect(int row, int col) const;
+    QRectF rangeRect(const CellRange& range) const;
+    // The whole row of the name of an active table (the handle included).
+    QRectF titleRect() const;
+    // Where the name is written; shown whenever the table shows a title.
+    QRectF titleTextRect() const;
+    QRectF columnAxisRect() const;
+    QRectF rowAxisRect() const;
+    QRectF moveHandleRect() const;
+    QRectF addColumnHandleRect() const;
+    QRectF addRowHandleRect() const;
+    QRectF addCornerHandleRect() const;
+
+    // The row containing *y* / the column containing *x*; -1 outside.
+    int rowAt(double y) const;
+    int columnAt(double x) const;
+    // First and last visible row / column overlapping the interval; {1, 0} when none does.
+    std::pair<int, int> visibleRows(double y1, double y2) const;
+    std::pair<int, int> visibleColumns(double x1, double x2) const;
+
+    // What *local* belongs to. *visibleArea* is the part of the item that is
+    // on screen (an empty rectangle means all of it); where frozen header
+    // rows or columns are pinned inside it, a point there hits them.
+    Hit hitTest(const QPointF& local, const QRectF& visibleArea = QRectF()) const;
+
+    // ---- painting ----------------------------------------------------------------------
+    QRectF boundingRect() const override;
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override;
+
+    // The text a cell shows: its value under the cell's format; "" for a
+    // blank cell, the label for an error. Shared with export and the CLI.
+    static QString displayText(const core::DocumentModel& document, const core::Grid& grid, int row, int col);
+
+signals:
+    // syncGeometry() changed the size of the item.
+    void geometryChanged();
+
+private:
+    class Metrics;
+    class CellPainter;
+
+    const core::DocumentModel& document_;
+    core::Grid& grid_;
+    std::unique_ptr<Metrics> metrics_;
+    Chrome chrome_{};
+    bool active_ = false;
+    std::optional<CellRange> selection_;
+    std::vector<ReferenceHighlight> highlights_;
+    std::vector<CellRange> pending_;
+};
+
+} // namespace ousia::ui

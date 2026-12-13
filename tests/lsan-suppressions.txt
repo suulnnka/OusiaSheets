@@ -1,0 +1,13 @@
+# LeakSanitizer runs at process exit, after Qt's font database and the text
+# shaping libraries (FreeType, HarfBuzz, fontconfig) have dropped the
+# pointers to their caches. Those blocks are not ours: they exist in any Qt
+# process that draws text. Allocations made in OusiaSheets' own code do not
+# match these patterns and are still reported.
+leak:libQt6Gui
+leak:libQt6Core
+leak:libQt6Widgets
+leak:libfreetype
+leak:libharfbuzz
+leak:libfontconfig
+leak:libfribidi
+leak:libglib-2.0

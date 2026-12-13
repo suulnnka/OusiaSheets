@@ -1,0 +1,163 @@
+#pragma once
+
+#include "core/model/CanvasObject.h"
+#include "core/model/Cell.h"
+#include "core/model/Grid.h"
+#include "core/model/Style.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace ousia::core {
+
+// A rectangle of cells that displays as one (merged_ranges).
+struct MergedRange {
+    EntityId id = kInvalidId;
+    EntityId startRowId = kInvalidId;
+    EntityId startColId = kInvalidId;
+    EntityId endRowId = kInvalidId;
+    EntityId endColId = kInvalidId;
+
+    friend bool operator==(const MergedRange&, const MergedRange&) = default;
+};
+
+// An editable table on the canvas: header/footer bands, gap-ordered rows and
+// columns with stable ids, and a sparse cell store (doc 03 section 2).
+//
+// Row/column bookkeeping (ids, order keys, the id -> order-key index) is owned
+// by this class; use its structure methods rather than editing `rows` /
+// `cols` order keys by hand. Cells inside `Row::cells` may be written
+// directly; report such writes with DocumentModel::noteCells().
+class Table : public CanvasObject, public Grid {
+public:
+    static constexpr int kMaxHeaderRows = 5;
+    static constexpr int kMaxHeaderCols = 5;
+    static constexpr int kMaxFooterRows = 5;
+    // Spacing between neighbouring order keys; a gap is split in half per
+    // insertion and the table is renumbered once a gap is exhausted.
+    static constexpr std::int64_t kOrderKeyStep = 65536;
+
+    struct Options {
+        int headerRows = 1;
+        int headerCols = 1;
+        int footerRows = 0;
+        bool freezeHeaderRows = false;
+        bool freezeHeaderCols = false;
+        bool showTitle = true;
+        bool alternatingRows = true;
+        double defaultRowHeight = 26.0;
+        double defaultColWidth = 108.0;
+        TableTheme theme;
+
+        friend bool operator==(const Options&, const Options&) = default;
+    };
+
+    struct Column {
+        EntityId id = kInvalidId;
+        std::int64_t orderKey = 0;
+        double width = 108.0;
+        bool hidden = false;
+        std::int32_t styleId = 0;
+    };
+
+    struct Row {
+        EntityId id = kInvalidId;
+        std::int64_t orderKey = 0;
+        double height = 26.0;
+        bool hidden = false;
+        bool filteredOut = false;
+        std::int32_t styleId = 0;
+        // Keyed by column id; only cells that differ from a blank one exist.
+        std::unordered_map<EntityId, Cell> cells;
+    };
+
+    Table(EntityId id, EntityId sheetId, std::string name);
+
+    // CanvasObject
+    std::string displayText() const override { return name(); }
+    // Width/height follow the visible rows and columns.
+    void syncBounds() override;
+    std::unique_ptr<CanvasObject> clone() const override;
+
+    // Grid
+    EntityId id() const override { return CanvasObject::id(); }
+    const std::string& name() const override { return CanvasObject::name(); }
+    int rowCount() const override { return static_cast<int>(rows.size()); }
+    int colCount() const override { return static_cast<int>(cols.size()); }
+    bool isQueryTable() const override { return false; }
+    int rowPos(EntityId rowId) const override;
+    int colPos(EntityId colId) const override;
+    EntityId rowIdAt(int rowPos) const override;
+    EntityId colIdAt(int colPos) const override;
+    int headerRows() const override;
+    int headerCols() const override;
+    int footerRows() const override;
+    bool isRowHidden(int rowPos) const override;
+    bool isColHidden(int colPos) const override;
+    bool hasCell(int rowPos, int colPos) const override;
+    const CellValue& valueAt(int rowPos, int colPos) const override;
+    std::int32_t formatIdAt(int rowPos, int colPos) const override;
+
+    Options options;
+    // Opaque to the core; interpreted by the app layer (tables.*_json).
+    std::string sortRulesJson = "[]";
+    std::string filterRulesJson = "[]";
+    std::string conditionalRulesJson = "[]";
+
+    std::vector<Row> rows; // visual order (ascending orderKey)
+    std::vector<Column> cols;
+    std::vector<MergedRange> mergedRanges;
+
+    // --- lookups ---------------------------------------------------------------------
+    const Cell* cell(EntityId rowId, EntityId colId) const;
+    Cell* cell(EntityId rowId, EntityId colId);
+    // Cell at a position, created on demand (does not record a change).
+    Cell& cellOrCreate(EntityId rowId, EntityId colId);
+    // Drops the cell when it is blank (keeps the store sparse).
+    void pruneCell(EntityId rowId, EntityId colId);
+    // Removes the cell regardless of its content.
+    void eraseCell(EntityId rowId, EntityId colId);
+
+    std::vector<EntityId> rowIds() const;
+    std::vector<EntityId> colIds() const;
+    // Last row (body or footer) holding any content; -1 for an empty table.
+    int lastUsedRow() const;
+    // Column whose last header row reads *title*, or kInvalidId.
+    EntityId columnByTitle(std::string_view title) const;
+    // Text of the last header row in a column ("" without header rows).
+    std::string columnTitle(int colPos) const;
+    const MergedRange* mergedRangeAt(int rowIndex, int colIndex) const;
+
+    // --- structure mutation (unrecorded; used by DocumentModel and the loader) -----
+    Row& appendRow(EntityId id, std::int64_t orderKey, double height);
+    Column& appendColumn(EntityId id, std::int64_t orderKey, double width);
+    // Inserts a row/column at a visual position (size() appends). The order
+    // key is chosen by the gap buffer; the table may be renumbered.
+    Row& insertRow(int pos, EntityId id);
+    Column& insertColumn(int pos, EntityId id);
+    std::vector<EntityId> eraseRows(int pos, int count);
+    std::vector<EntityId> eraseColumns(int pos, int count);
+    // Moves [fromPos, fromPos + count) so that it starts at *toPos* afterwards.
+    void moveRows(int fromPos, int count, int toPos);
+    void moveColumns(int fromPos, int count, int toPos);
+    // Restores a given visual order (sorting): renumbers the whole table.
+    void reorderRows(const std::vector<EntityId>& rowIdsInOrder);
+    void reorderColumns(const std::vector<EntityId>& colIdsInOrder);
+    void renumberRows();
+    void renumberColumns();
+    // Removes merged ranges that intersect a position rectangle.
+    void eraseMergedIntersecting(int rowPos, int colPos, int rowCount, int colCount);
+
+private:
+    template <typename Axis>
+    static void renumber(std::vector<Axis>& axis, std::unordered_map<EntityId, std::int64_t>& keys);
+
+    std::unordered_map<EntityId, std::int64_t> rowKeys_;
+    std::unordered_map<EntityId, std::int64_t> colKeys_;
+};
+
+} // namespace ousia::core

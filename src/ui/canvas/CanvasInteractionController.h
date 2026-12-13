@@ -1,0 +1,216 @@
+#pragma once
+
+#include "core/model/Document.h"
+#include "core/types/CellFormat.h"
+#include "core/types/EntityId.h"
+#include "ui/CanvasObjectItem.h"
+#include "ui/Selection.h"
+#include "ui/TableGraphicsItem.h"
+
+#include <QLineF>
+#include <QObject>
+#include <QPointF>
+#include <QString>
+
+#include <optional>
+#include <vector>
+
+class QContextMenuEvent;
+class QKeyEvent;
+class QMouseEvent;
+
+namespace ousia::app {
+class DocumentSession;
+}
+
+namespace ousia::ui {
+
+class CanvasScene;
+class CanvasView;
+class FormulaPopupEditor;
+class InlineCellEditor;
+
+// The interaction state machine (doc 02 section 3.3). It owns the selection,
+// the two floating editors and the drag in progress, and issues every command
+// the user's input produces. The view forwards mouse and keyboard events; the
+// area drives programmatic navigation.
+class CanvasInteractionController : public QObject {
+    Q_OBJECT
+
+public:
+    enum class State {
+        Idle,
+        SelectingCells,
+        RubberBandSelecting,
+        DraggingObjects,
+        ResizingObject,
+        RotatingObject,
+        SelectingAxis,
+        ResizingAxis,
+        ReorderingAxis,
+        AutofillDragging,
+        HandleDragging,   // the [=] [||] [○] add handles
+        MovingTable,      // the (●) handle, the title or the card margin
+        EditingText,      // inline cell / text box editor open
+        EditingFormula,   // formula popup open
+        PickingFormulaRef, // choosing cells on the canvas for a reference
+        SliderDragging,   // a slider cell control previews
+        Panning           // middle button / space drag (handled by the view)
+    };
+
+    explicit CanvasInteractionController(app::DocumentSession& session, CanvasView& view);
+    ~CanvasInteractionController() override;
+
+    CanvasScene* scene() const;
+
+    // ---- input (called by the view) --------------------------------------------------
+    void onPress(QMouseEvent* event);
+    void onMove(QMouseEvent* event);
+    void onRelease(QMouseEvent* event);
+    void onDoubleClick(QMouseEvent* event);
+    // A right click selects what is under the cursor, as a left click on
+    // something not selected yet would, and asks for the menu of that.
+    void onContextMenu(QContextMenuEvent* event);
+    // Consumes the key when it belongs to the canvas.
+    bool onKeyDown(QKeyEvent* event);
+
+    // ---- selection -------------------------------------------------------------------
+    const SelectionState& selection() const { return selection_; }
+    void setSelection(const SelectionState& selection);
+    void focusCell(core::EntityId tableId, int row, int col);
+    void focusObject(core::EntityId objectId);
+    void selectAll();
+    void clearSelection();
+
+    // ---- the selection, through commands ----------------------------------------------
+    void deleteSelection();
+    void mergeSelection();
+    void unmergeSelection();
+
+    // ---- editing ----------------------------------------------------------------------
+    bool isEditing() const;
+    void finishEditing(bool commit);
+    // Selection repair after one unit of work: a removed table or row drops
+    // out of the selection; inserted rows inside the selection grow it.
+    void repairAfterEvents(const std::vector<core::DocumentChangeEvent>& events);
+    // Floating editors follow the viewport (scroll, zoom).
+    void repositionEditors();
+
+signals:
+    void selectionChanged(const SelectionState& selection);
+    void editStateChanged(bool editing);
+    void messageRaised(const QString& text);
+    void contextMenuRequested();
+    // A programmatic focus lands on another sheet: the area shows it first.
+    void sheetSwitchRequested(core::EntityId sheetId);
+
+private:
+    // What a press grabbed; fields are used by the states that need them.
+    struct Drag {
+        QPointF startScene;
+        QPointF lastScene;
+        core::EntityId tableId = core::kInvalidId;
+        TableGraphicsItem* item = nullptr;
+        bool moved = false;
+        // SelectingCells / SelectingAxis / AutofillDragging
+        int anchorRow = 0;
+        int anchorCol = 0;
+        bool isRowAxis = false;
+        // objects
+        std::vector<core::EntityId> objectIds;
+        std::vector<core::Rect> originalBounds;
+        double originalRotation = 0.0;
+        CanvasObjectItem* grabbedItem = nullptr;
+        CanvasObjectItem::Handle handle = CanvasObjectItem::Handle::None;
+        core::Rect resizedBounds;
+        double finalRotation = 0.0;
+        // ResizingAxis / ReorderingAxis
+        bool isRow = false;
+        int axisIndex = -1;
+        double originalSize = 0.0;
+        double finalSize = 0.0;
+        int insertPos = -1;
+        // HandleDragging
+        bool addRows = false;
+        bool addCols = false;
+        int addCount = 0;
+        // MovingTable
+        QPointF itemStartPos;
+        // AutofillDragging
+        CellRange seed{0, 0, 0, 0};
+        CellRange filled{0, 0, 0, 0};
+        // PickingFormulaRef
+        TableGraphicsItem* pickItem = nullptr;
+        // SliderDragging
+        core::EntityId sliderTable = core::kInvalidId;
+        int sliderRow = -1;
+        int sliderCol = -1;
+        double sliderOriginal = 0.0;
+        double sliderValue = 0.0;
+    };
+
+    struct Pick {
+        TableGraphicsItem* table = nullptr;
+        CanvasObjectItem* object = nullptr;
+        TableGraphicsItem::Hit hit;
+        QPointF scenePos;
+    };
+
+    // ---- helpers ------------------------------------------------------------------------
+    Pick pickAt(const QPointF& viewportPos) const;
+    core::CellKey cellKeyOf(const TableGraphicsItem* item, int row, int col) const;
+    core::CellFormat formatOf(const core::CellKey& key) const;
+    QRectF cellViewportRect(const TableGraphicsItem* item, int row, int col) const;
+    void refreshScene();
+    void emitSelection();
+    void setCellSelection(int anchorRow, int anchorCol, int row, int col);
+    // Moves the current cell; *wrap* rolls over to the next / previous row and
+    // appends a row when Tab leaves the last cell.
+    void moveCurrent(int rowDelta, int colDelta, bool extend, bool wrap);
+
+    void handleObjectPress(const Pick& pick, Qt::KeyboardModifiers modifiers);
+    void handleTablePress(const Pick& pick, Qt::KeyboardModifiers modifiers, const QPointF& viewportPos);
+    void handleControlPress(const Pick& pick, const QPointF& viewportPos);
+    // Clamps *row*/*col* into the grid; returns false for an empty grid.
+    static bool clampCell(const TableGraphicsItem* item, int& row, int& col);
+
+    // ---- editing ------------------------------------------------------------------------
+    enum class EditTarget { None, Cell, TextBox };
+    void ensureInlineEditor();
+    void startCellEdit(int row, int col, const QString& initial, bool selectAllText);
+    void startFormulaEdit(int row, int col, const QString& source);
+    void startTextBoxEdit(CanvasObjectItem* item);
+    void startTitleEdit(TableGraphicsItem* item);
+    void commitInlineText(const QString& text);
+    void commitTextBoxText(const QString& text);
+    void storeFormula(const core::CellKey& key, const QString& source);
+    void closeInline();
+    void closeFormula();
+    void setEditingState(bool editing);
+
+    // ---- drags --------------------------------------------------------------------------
+    void finishObjectDrag(bool commit);
+    std::vector<QLineF> smartGuideLines(const std::vector<double>& vertical, const std::vector<double>& horizontal) const;
+    void performAutofill(const CellRange& seed, const CellRange& filled);
+
+    app::DocumentSession& session_;
+    CanvasView& view_;
+    State state_ = State::Idle;
+    SelectionState selection_;
+    Drag drag_;
+    EditTarget editTarget_ = EditTarget::None;
+    core::EntityId editTableId_ = core::kInvalidId;
+    int editRow_ = -1;
+    int editCol_ = -1;
+    core::EntityId editObjectId_ = core::kInvalidId;
+    core::EntityId titleEditId_ = core::kInvalidId;
+    bool titleActive_ = false;
+    std::vector<ReferenceHighlight> highlights_;
+
+    InlineCellEditor* inline_ = nullptr;
+    FormulaPopupEditor* formula_ = nullptr;
+    class TitleEditor;
+    TitleEditor* title_ = nullptr;
+};
+
+} // namespace ousia::ui

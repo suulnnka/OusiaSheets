@@ -1,0 +1,25 @@
+# Build trees
+/build/
+/build-*/
+/out/
+/compile_commands.json
+/.cache/
+CMakeUserPresets.json
+
+# Third-party sources are downloaded at configure time (see cmake/ThirdParty.cmake)
+/third_party/*
+!/third_party/README.md
+
+# Documents produced while running the application
+*.ousia
+*.ousia-wal
+*.ousia-shm
+*.ousia.bak
+# ...except checked-in fixtures used by storage/migration tests
+!tests/**/*.ousia
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store

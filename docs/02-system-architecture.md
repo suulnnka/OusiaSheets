@@ -64,7 +64,7 @@ flowchart TB
 | 模块库名 | 类型 | 依赖 | 核心职责 |
 | --- | --- | --- | --- |
 | `ousia_core` | 静态库（纯 C++20） | 无第三方 UI 库 | 文档对象模型、稳定 ID 分配、稀疏单元格矩阵、样式池、表格行列几何索引（前缀和）、事件定义 |
-| `ousia_formula` | 静态库（纯 C++20） | `ousia_core`, `quickjs-ng` | JS 混合公式词法分析、引用转译、结构引用重写、DAG 依赖图与拓扑排序、QuickJS-ng 沙箱求值、内置函数库 |
+| `ousia_formula` | 静态库（纯 C++20） | `ousia_core`, `quickjs-ng` | 列级 JS 混合公式词法分析、绝对单元格与相对列/行偏移（`$1`/`$-1`）转译、结构引用维护、列订阅/行实例 DAG 依赖图与拓扑排序、QuickJS-ng 沙箱求值、内置函数库 |
 | `ousia_sql` | 静态库（纯 C++20） | `ousia_core`, `sqlite3` | 隔离 `:memory:` SQLite 只读查询运行时、`OusiaVTabModule` 虚拟表投影、`sqlite3_set_authorizer` 只读守卫与表级依赖提取 |
 | `ousia_storage` | 静态库（纯 C++20） | `ousia_core`, `sqlite3` | `.ousia` 数据库读写、增量事务落盘、WAL 管理、Savepoint、崩溃恢复、媒体 BLOB 管理、Schema 迁移 |
 | `ousia_io` | 静态库（纯 C++20） | `ousia_core` | CSV/TSV/JSON/XLSX 导入导出器 |
@@ -100,7 +100,7 @@ flowchart TB
    - Pass 2：可见单元格自定义背景填充（含条件高亮覆盖）；
    - Pass 3：合并单元格遮罩与网格线（先细网格，后粗分隔线：标题区与正文区分隔线）；
    - Pass 4：单元格内容（缓存 `QStaticText` / 格式化文本布局、或直接绘制复选框/星级/滑块/弹出菜单胶囊）；
-   - Pass 5：错误角标（红色小三角，悬停显示 JS 公式错误详情）、公式指示角标、溢出截断提示。
+   - Pass 5：错误角标（红色小三角，悬停显示该行公式求值错误详情）、公式列列头 `fx` 徽标、溢出截断提示。
 3. **粘性标题冻结（Sticky Headers）**：
    - 当表格开启“冻结标题行/标题列”且画布视口滚动到表格内部时，`paint()` 在最后额外将标题行/标题列平移到视口边缘重绘一层（带轻微底部投影），交互命中测试同步考虑偏移量。
 
@@ -115,25 +115,25 @@ stateDiagram-v2
     Idle --> SelectingCells : 在表格内按下左键
     Idle --> ResizingAxis : 拖拽行列标尺分隔线
     Idle --> ReorderingAxis : 拖拽已选中的行头/列头
-    Idle --> AutofillDragging : 拖拽选区边缘黄点手柄
+    Idle --> AutofillDragging : 拖拽普通数据列选区边缘黄点手柄
     Idle --> TableHandleDragging : 拖拽增删行列手柄 [=] [||] [○]
     Idle --> RubberBandSelecting : 在空白画布拖拽
-    Idle --> EditingCellText : 双击单元格 / 直接输入非'='字符
-    Idle --> EditingFormula : 输入'=' / 双击公式单元格
+    Idle --> EditingCellText : 双击普通数据格或标题格 / 直接输入非'='字符
+    Idle --> EditingFormula : 点击列头 fx / 输入'=' / 双击公式列数据格
 
-    EditingFormula --> PickingFormulaRef : 公式态下点击/框选任意表格单元格
+    EditingFormula --> PickingFormulaRef : 公式态下点击列头（相对列）或单元格/区域（绝对坐标）
     PickingFormulaRef --> EditingFormula : 释放鼠标，插入/更新引用胶囊
 
     DraggingObjects --> Idle : 释放鼠标（提交 MoveObjectsCommand）
     SelectingCells --> Idle : 释放鼠标
     AutofillDragging --> Idle : 释放鼠标（提交 AutofillCommand）
     EditingCellText --> Idle : Enter/Tab/点击外部（提交 EditCellCommand）
-    EditingFormula --> Idle : Enter/点击✓（提交 SetFormulaCommand）
+    EditingFormula --> Idle : Enter/点击✓（提交 SetColumnFormulaCommand）
 ```
 
 ### 3.4 浮动编辑控件架构
 - **`InlineCellEditor`**：挂载于 `CanvasView::viewport()` 上方的无边框自适配 `QPlainTextEdit`，随画布缩放比（`transform().m11()`）实时缩放字体大小，当文本超出单元格宽度时自动向右侧（或向下换行）平滑扩张。
-- **`FormulaPopupEditor`**：挂载于主窗口/视口的自定义浮动面板（支持标题条拖拽），内部基于自定义 `QTextEdit` + `QSyntaxHighlighter` + 自定义对象替换字符（`QTextObjectInterface`）实现**可点击、可切绝对/相对引用的彩色引用胶囊（Token Pill）**。
+- **`FormulaPopupEditor`**：挂载于主窗口/视口的自定义浮动列公式面板（支持标题条拖拽），内部基于自定义 `QTextEdit` + `QSyntaxHighlighter` + 自定义对象替换字符（`QTextObjectInterface`）实现**区分绝对单元格引用、相对列引用及上下行偏移（`$1`/`$-1`）的彩色引用胶囊（Token Pill）**。
 
 ### 3.5 `ChartGraphicsItem` 矢量图表引擎
 - 基于 `QPainter` 自研轻量矢量图表渲染器（支持柱状图、折线图、面积图、饼图/环图、散点图）。
@@ -182,11 +182,11 @@ sequenceDiagram
     participant DB as SQLite (WAL)
     participant FE as FormulaEngine (DAG)
 
-    UI->>Stack: pushAndExecute(SetCellFormulaCommand)
+    UI->>Stack: pushAndExecute(SetColumnFormulaCommand)
     Stack->>DB: BEGIN IMMEDIATE
-    Stack->>Model: 应用模型变更（更新单元格/行列/样式）
+    Stack->>Model: 应用模型变更（更新列公式定义 / 单元格 / 行列 / 样式）
     Stack->>DB: 写入本次增量 Delta（Prepared Statements）
-    Stack->>FE: 通知受影响节点（更新 AST / 依赖边 / 标记脏节点）
+    Stack->>FE: 通知受影响列/行（更新列级 IR / 依赖边 / 标记脏行实例）
     FE->>Model: 同步快速重算（预算 <= 16ms）或投递异步重算任务
     FE->>DB: 写入最新缓存求值结果（cached_value）
     Stack->>DB: COMMIT
@@ -209,9 +209,9 @@ sequenceDiagram
 | **I/O 与后台维护线程** | 周期性 SQLite `WAL` PASSIVE Checkpoint、大图缩略图解码、CSV/XLSX/PDF 导入导出 | 通过独立只读数据库连接（SQLite WAL 模式下读写完全并发无阻塞）或安全队列协作 |
 
 ### 5.1 混合同步/异步重算策略（Hybrid Recalc）
-- 绝大多数编辑（修改一个数字触发 10~200 个简单求和公式）在主线程同步计算耗时 < 2ms，立即同步刷新无闪烁。
+- 绝大多数编辑（修改一个数字触发 10~200 个受影响的公式列数据行重算）在主线程同步计算耗时 < 2ms，立即同步刷新无闪烁。
 - `RecalcCoordinator` 设置主线程**时间片预算（默认 12ms）**：
-  - 按拓扑顺序同步执行脏单元格重算；
+  - 按拓扑顺序同步执行脏公式行重算；
   - 若 12ms 内全部算完，本帧直接出最终结果；
   - 若超出 12ms，或触发了跨表 SQL 查询结果表刷新，立即将剩余脏节点打包为不可变数据快照移交 Compute Worker 异步求值，受影响单元格/查询表先保留原值并显示轻量计算中指示，Worker 每完成一批（每 30ms 或完成全部）通过队列回传主线程更新缓存值与画面。
 
@@ -232,11 +232,11 @@ OusiaSheets/
 │   │   ├── model/                  # Document, Sheet, CanvasObject, Table, QueryTable, Cell, Style, Chart
 │   │   ├── layout/                 # TableAxisMetrics, MergedRangeIndex, SmartGuideSolver
 │   │   └── types/                  # EntityId, CellValue, CellFormat, ErrorCode
-│   ├── formula/                    # ousia_formula（纯 C++20 JS 公式引擎）
-│   │   ├── lexer/                  # 词法分析器（区分 JS Token 与单元格/区域引用）
-│   │   ├── transpiler/             # 引用提取、结构化 ID 绑定、JS 转译、引用重写
-│   │   ├── graph/                  # DependencyGraph (DAG), 拓扑排序, 循环检测
-│   │   ├── runtime/                # QuickJS-ng 沙箱包装, CellRef/RangeView 宿主绑定
+│   ├── formula/                    # ousia_formula（纯 C++20 列级 JS 公式引擎）
+│   │   ├── lexer/                  # 词法分析器（区分 JS Token、绝对单元格、相对列名及 $1/$-1 行偏移）
+│   │   ├── transpiler/             # 列级引用提取、稳定 ID 绑定、JS 转译、显示源码重建
+│   │   ├── graph/                  # DependencyGraph (列订阅 + 行实例 DAG), 拓扑排序, 循环检测
+│   │   ├── runtime/                # QuickJS-ng 沙箱包装, 行上下文绑定与 RangeView 宿主对象
 │   │   └── builtins/               # 内置电子表格函数库（SUM/AVG/IF/VLOOKUP 等）
 │   ├── sql/                        # ousia_sql（纯 C++20 只读 SQL 查询引擎）
 │   │   ├── SqlQueryEngine.*        # 隔离 :memory: SQLite 连接、超时/行数限制、查询执行

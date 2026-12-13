@@ -119,6 +119,8 @@ erDiagram
         REAL width
         INTEGER hidden
         INTEGER default_style_id FK
+        TEXT formula_source
+        TEXT formula_ir_json
     }
 
     cells {
@@ -128,8 +130,6 @@ erDiagram
         INTEGER value_type
         REAL num_value
         TEXT raw_text
-        TEXT formula_source
-        TEXT formula_ir_json
         INTEGER cached_type
         REAL cached_num
         TEXT cached_text
@@ -341,17 +341,24 @@ CREATE TABLE table_cols (
     order_key        INTEGER NOT NULL,
     width            REAL    NOT NULL DEFAULT 108.0,
     hidden           INTEGER NOT NULL DEFAULT 0,
-    default_style_id INTEGER REFERENCES cell_styles(id) ON DELETE SET NULL
+    default_style_id INTEGER REFERENCES cell_styles(id) ON DELETE SET NULL,
+
+    -- 列级公式定义与结构化引用 IR（不允许单格公式；NULL 表示普通数据列，非 NULL 表示公式列）
+    formula_source   TEXT,            -- 人类可读列公式文本，如 '= (余额$1 ?? 0) + 收入 - 支出'
+    formula_ir_json  TEXT             -- 列级结构化引用绑定（保存目标 table_id/row_id/col_id 与 row_delta）
 );
 
 CREATE INDEX idx_table_cols_order ON table_cols(table_id, order_key);
+-- 便于快速扫描公式列以重建内存 DAG
+CREATE INDEX idx_table_cols_formula ON table_cols(table_id) WHERE formula_source IS NOT NULL;
 
 -- ============================================================================
 -- 6. 稀疏单元格表
 -- ============================================================================
 -- value_type / cached_type 枚举:
 --   0 = Empty, 1 = Number, 2 = String, 3 = Boolean,
---   4 = DateTime(ms), 5 = Duration(ms), 6 = Formula, 7 = Error, 8 = JsonObject/Array
+--   4 = DateTime(ms), 5 = Duration(ms), 6 = Computed(公式列数据行缓存), 7 = Error, 8 = JsonObject/Array
+-- 说明: 单元格本身不持有公式定义；公式列的数据行仅在此表缓存求值结果（cached_* / error_*）及可选样式覆盖
 CREATE TABLE cells (
     table_id        INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
     row_id          INTEGER NOT NULL REFERENCES table_rows(id)    ON DELETE CASCADE,
@@ -361,11 +368,7 @@ CREATE TABLE cells (
     num_value       REAL,             -- Number / Boolean(0/1) / DateTime / Duration
     raw_text        TEXT,             -- String 原文或用户原始输入文本
 
-    -- 公式定义与结构化引用 IR（供结构变更后重建显示文本与依赖图）
-    formula_source  TEXT,             -- 人类可读公式文本，如 '= SUM(A2:A10)'
-    formula_ir_json TEXT,             -- 结构化引用绑定（保存目标 table_id/row_id/col_id）
-
-    -- 公式求值结果缓存（打开文档即可立即秒开渲染，无需等待全量重算）
+    -- 公式列求值结果缓存（打开文档即可立即秒开渲染，无需等待全量重算）
     cached_type     INTEGER NOT NULL DEFAULT 0,
     cached_num      REAL,
     cached_text     TEXT,
@@ -379,9 +382,6 @@ CREATE TABLE cells (
 
     PRIMARY KEY (table_id, row_id, col_id)
 ) WITHOUT ROWID;
-
--- 便于快速扫描含公式的单元格以构建内存 DAG
-CREATE INDEX idx_cells_formula ON cells(table_id) WHERE value_type = 6;
 
 -- ============================================================================
 -- 7. 合并单元格与条件高亮规则
@@ -485,7 +485,7 @@ CREATE TABLE media_assets (
 打开一个 `.ousia` 文件时，不需要阻塞加载所有工作表的全部数据：
 1. **阶段 1（< 30ms）**：读取 `document_meta`、`sheets`、全部 `custom_functions`、以及 `cell_styles`/`cell_formats` 池。
 2. **阶段 2（< 100ms）**：加载当前激活工作表（`active_sheet_id`）的全部 `canvas_objects`、`tables`、`table_rows`、`table_cols`、`cells`（含 `cached_*` 结果）与 `charts`，**立即渲染出完整首屏画面**。
-3. **阶段 3（后台异步）**：预加载其余工作表的元结构与含公式单元格（`WHERE value_type = 6`），在后台重建跨表依赖图（DAG）。
+3. **阶段 3（后台异步）**：预加载其余工作表的元结构、公式列定义（`table_cols WHERE formula_source IS NOT NULL`）与相关行数据，在后台重建跨表依赖图（DAG）。
 
 ### 5.2 增量保存与 WAL 实时落盘
 - **默认“持续自动保存（Autosave）”模式（类 Apple Numbers）**：
@@ -515,7 +515,7 @@ SELECT
     c.order_key                         AS col_order,
     ce.value_type,
     COALESCE(ce.cached_text, ce.raw_text, CAST(ce.cached_num AS TEXT), CAST(ce.num_value AS TEXT)) AS display_value,
-    ce.formula_source
+    c.formula_source                    AS col_formula_source
 FROM cells ce
 JOIN tables t          ON t.object_id = ce.table_id
 JOIN canvas_objects co ON co.id       = t.object_id

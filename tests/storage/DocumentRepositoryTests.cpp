@@ -80,15 +80,13 @@ void buildRichDocument(RichDoc& doc)
     percentOptions.thousandsSep = false;
     doc.percentFormat = model.internFormat(core::CellFormat::of(core::FormatKind::Percent, percentOptions));
 
-    // Table A: header/footer bands, every literal value type, two formula columns.
+    // Table A: the header row, a footer row, every literal value type, two
+    // formula columns.
     auto& table = model.addTable(doc.sheet1, "预算", 40.0, 60.0, 8, 6);
     doc.tableA = table.id();
     core::Table::Options options;
-    options.headerRows = 2;
-    options.headerCols = 1;
     options.footerRows = 1;
     options.freezeHeaderRows = true;
-    options.freezeHeaderCols = true;
     options.showTitle = false;
     options.alternatingRows = false;
     options.defaultRowHeight = 24.0;
@@ -104,7 +102,8 @@ void buildRichDocument(RichDoc& doc)
     const auto setCell = [&](int rowPos, int colPos, core::CellValue value) {
         table.cellOrCreate(table.rowIdAt(rowPos), table.colIdAt(colPos)).value = std::move(value);
     };
-    // Header (2 rows) + header column.
+    // The header row (row 0): the column titles. Written like any cell, they
+    // are kept apart from the data, one per column.
     setCell(0, 0, core::CellValue::text("项目"));
     setCell(0, 1, core::CellValue::text("数量"));
     setCell(0, 2, core::CellValue::text("单价"));
@@ -132,8 +131,8 @@ void buildRichDocument(RichDoc& doc)
 
     // Two formula columns (doc 04 section 2.1): the column carries the source
     // and the compiled references, its data rows the computed results —
-    // numbers in one, an error in the other. The header row of a formula
-    // column is an ordinary cell: it is no data row. The footer row holds a
+    // numbers in one, an error in the other. The header cell of a formula
+    // column is its title, untouched by the formula. The footer row holds a
     // static label, as footer rows take no formula.
     doc.formulaCol = table.colIdAt(4);
     doc.failingCol = table.colIdAt(5);
@@ -155,6 +154,9 @@ void buildRichDocument(RichDoc& doc)
         styled.formatId = doc.currencyFormat;
     }
     model.setCellFormat(doc.tableA, table.rowIdAt(2), table.colIdAt(3), doc.percentFormat);
+    // A header cell has a style and a format of its own.
+    model.setCellStyle(doc.tableA, table.rowIdAt(0), table.colIdAt(1), doc.boldStyle);
+    model.setCellFormat(doc.tableA, table.rowIdAt(0), table.colIdAt(2), doc.currencyFormat);
     model.setRowHeight(doc.tableA, 3, 44.0);
     model.setRowHidden(doc.tableA, 4, true);
     model.setRowFilteredOut(doc.tableA, 5, true);
@@ -350,6 +352,8 @@ void requireSameTable(const core::Table& original, const core::Table& loaded)
         // A formula column stays one: source and compiled references.
         CHECK(a.formulaSource == b.formulaSource);
         CHECK(a.formulaIr == b.formulaIr);
+        // Its header cell is the column's own.
+        requireSameCell(a.header, b.header);
     }
     REQUIRE(loaded.mergedRanges.size() == original.mergedRanges.size());
     for (std::size_t i = 0; i < original.mergedRanges.size(); ++i) {
@@ -426,6 +430,16 @@ TEST_CASE("create and open round trip a rich document", "[storage][repository]")
     const auto* table = loaded.objectById<core::Table>(doc.tableA);
     REQUIRE(table != nullptr);
     requireSameTable(*doc.model.tableById(doc.tableA), *table);
+    // The header row is row 0, and its cells belong to the columns.
+    CHECK(table->headerRows() == 1);
+    CHECK(table->isHeaderRow(table->rowIdAt(0)));
+    CHECK(table->rows.front().cells.empty());
+    CHECK(table->columnTitle(1) == "数量");
+    CHECK(table->columnByTitle("单价") == table->colIdAt(2));
+    CHECK(table->cols[1].header.styleId == doc.boldStyle);
+    CHECK(table->cols[2].header.formatId == doc.currencyFormat);
+    CHECK(table->cols[0].header.styleId == 0); // a title without a style
+    CHECK(table->valueAt(0, 5).text() == "校验");
 
     // Conditional rules are reassembled row by row.
     const auto parsedRules = core::Json::parse(table->conditionalRulesJson);
@@ -599,7 +613,8 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
         f.persist();
         CHECK(rowCount(f.db(), ("SELECT count(*) FROM cells" + where).c_str()) == 0);
 
-        // String and JSON text lives in raw_text.
+        // String and JSON text lives in raw_text. The header row's cell is
+        // the column's own: it goes to header_cells, not to cells.
         core::Cell& textCell = f.model.cellAt(f.tableId, f.table().rowIdAt(0), f.table().colIdAt(0));
         textCell.value = core::CellValue::text("项目名");
         core::Cell& jsonCell = f.model.cellAt(f.tableId, f.table().rowIdAt(1), f.table().colIdAt(2));
@@ -608,10 +623,16 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
         boolCell.value = core::CellValue::boolean(true);
         f.persist();
         CHECK(queryText(f.db(),
-            ("SELECT raw_text FROM cells WHERE table_id=" + std::to_string(f.tableId)
-                + " AND row_id=" + std::to_string(f.table().rowIdAt(0))
+            ("SELECT raw_text FROM header_cells WHERE table_id=" + std::to_string(f.tableId)
                 + " AND col_id=" + std::to_string(f.table().colIdAt(0))).c_str()).value_or("")
             == "项目名");
+        CHECK(rowCount(f.db(),
+            ("SELECT count(*) FROM cells WHERE table_id=" + std::to_string(f.tableId)
+                + " AND row_id=" + std::to_string(f.table().rowIdAt(0))).c_str()) == 0);
+        // Clearing the header cell removes its row as well.
+        f.model.eraseCell(f.tableId, f.table().rowIdAt(0), f.table().colIdAt(0));
+        f.persist();
+        CHECK(rowCount(f.db(), "SELECT count(*) FROM header_cells") == 0);
         CHECK(queryInt(f.db(),
             ("SELECT value_type FROM cells WHERE row_id=" + std::to_string(f.table().rowIdAt(1))
                 + " AND col_id=" + std::to_string(f.table().colIdAt(3))).c_str()).value_or(-1) == 3);
@@ -689,7 +710,6 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
             + std::to_string(warnStyle)).c_str()).value_or(0) == 1);
 
         core::Table::Options options = f.table().options;
-        options.headerRows = 2;
         options.footerRows = 1;
         options.freezeHeaderRows = true;
         options.showTitle = false;
@@ -715,7 +735,6 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
         f.persist();
 
         const std::string tablesWhere = " WHERE object_id = " + std::to_string(f.tableId);
-        CHECK(queryInt(f.db(), ("SELECT header_rows FROM tables" + tablesWhere).c_str()).value_or(0) == 2);
         CHECK(queryInt(f.db(), ("SELECT footer_rows FROM tables" + tablesWhere).c_str()).value_or(0) == 1);
         CHECK(queryInt(f.db(), ("SELECT freeze_header_rows FROM tables" + tablesWhere).c_str()).value_or(0)
             == 1);
@@ -761,7 +780,7 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
     {
         PersistFixture f("persist-object-added");
         auto& second = f.model.addTable(f.sheetId, "Second", 300.0, 300.0, 3, 2);
-        f.model.cellAt(second.id(), second.rowIdAt(0), second.colIdAt(1)).value =
+        f.model.cellAt(second.id(), second.rowIdAt(1), second.colIdAt(1)).value =
             core::CellValue::number(7);
         f.persist();
 
@@ -818,10 +837,14 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
         PersistFixture f("persist-object-removed");
         auto& second = f.model.addTable(f.sheetId, "Second", 300.0, 300.0, 3, 2);
         const EntityId secondId = second.id();
-        f.model.cellAt(secondId, second.rowIdAt(0), second.colIdAt(0)).value =
+        f.model.cellAt(secondId, second.rowIdAt(1), second.colIdAt(0)).value =
             core::CellValue::number(7);
+        f.model.cellAt(secondId, second.rowIdAt(0), second.colIdAt(0)).value =
+            core::CellValue::text("名称"); // the header row: kept in header_cells
         f.persist();
         CHECK(queryInt(f.db(), ("SELECT count(*) FROM cells WHERE table_id = "
+            + std::to_string(secondId)).c_str()).value_or(0) == 1);
+        CHECK(queryInt(f.db(), ("SELECT count(*) FROM header_cells WHERE table_id = "
             + std::to_string(secondId)).c_str()).value_or(0) == 1);
 
         CHECK(f.model.removeObject(secondId));
@@ -835,6 +858,8 @@ TEST_CASE("persist applies every event kind", "[storage][repository][persist]")
         CHECK(queryInt(f.db(), ("SELECT count(*) FROM table_cols WHERE table_id = "
             + std::to_string(secondId)).c_str()).value_or(1) == 0);
         CHECK(queryInt(f.db(), ("SELECT count(*) FROM cells WHERE table_id = "
+            + std::to_string(secondId)).c_str()).value_or(1) == 0);
+        CHECK(queryInt(f.db(), ("SELECT count(*) FROM header_cells WHERE table_id = "
             + std::to_string(secondId)).c_str()).value_or(1) == 0);
     }
 
@@ -996,7 +1021,7 @@ TEST_CASE("v_cells_readable serves external SQL tools", "[storage][repository][v
     // The view is queried through the same C API an external tool would use.
     std::string error;
     Statement stmt = db.prepare(
-        "SELECT sheet_name, table_name, row_order, col_order, value_type, display_value,"
+        "SELECT sheet_name, table_name, row_order, col_order, col_title, value_type, display_value,"
         " col_formula_source FROM v_cells_readable ORDER BY sheet_name, table_name, row_order, col_order",
         &error);
     REQUIRE(stmt.isValid());
@@ -1006,24 +1031,31 @@ TEST_CASE("v_cells_readable serves external SQL tools", "[storage][repository][v
         std::string table;
         std::int64_t rowOrder;
         std::int64_t colOrder;
+        std::string title;
         std::int64_t valueType;
         std::string display;
         std::string formula;
     };
     std::vector<Row> rows;
     while (stmt.step(&error)) {
-        rows.push_back(Row{stmt.text(0), stmt.text(1), stmt.int64(2), stmt.int64(3), stmt.int64(4),
-            stmt.text(5), stmt.text(6)});
+        rows.push_back(Row{stmt.text(0), stmt.text(1), stmt.int64(2), stmt.int64(3), stmt.text(4), stmt.int64(5),
+            stmt.text(6), stmt.text(7)});
     }
     REQUIRE(error.empty());
     REQUIRE(rows.size() >= 20);
 
-    // First visible cell: the header of 预算 (sheet 概览).
+    // First data cell: the first body row of 预算 (sheet 概览), under the
+    // title of its column. The header cells themselves are not data: they are
+    // in header_cells, and only their text shows here.
     CHECK(rows.front().sheet == "概览");
     CHECK(rows.front().table == "预算");
     CHECK(rows.front().valueType == 2);
-    CHECK(rows.front().display == "项目");
+    CHECK(rows.front().display == "分类");
+    CHECK(rows.front().title == "项目");
     CHECK(rows.front().formula.empty());
+    CHECK(rowCount(db, ("SELECT count(*) FROM header_cells WHERE table_id = " + std::to_string(doc.tableA)).c_str()) == 6);
+    CHECK(queryText(db, ("SELECT raw_text FROM header_cells WHERE table_id = " + std::to_string(doc.tableA)
+        + " AND col_id = " + std::to_string(doc.formulaCol)).c_str()).value_or("") == "税额");
 
     // The data rows of a formula column are marked as computed (value_type 6)
     // and expose the column's formula; what they display is the result. Every
@@ -1048,8 +1080,10 @@ TEST_CASE("v_cells_readable serves external SQL tools", "[storage][repository][v
                 CHECK(row.display.empty()); // an error has no display text of its own
             }
         } else if (row.colOrder >= 262144) { // the fifth and sixth columns: the formula columns
-            // The header and footer cells of a formula column name its formula
-            // too; they are not computed, so they are not marked.
+            // The footer cell of a formula column names its formula too; it
+            // is not computed, so it is not marked.
+            CHECK(row.display == "合计");
+            CHECK((row.title == "税额" || row.title == "校验"));
             CHECK_FALSE(row.formula.empty());
         } else {
             CHECK(row.formula.empty());
@@ -1298,7 +1332,9 @@ void measureCellDocument(const char* label, int rows, int cols, const std::files
     const double persistMs = persistTimer.ms();
     events.clear();
 
-    CHECK(queryInt(repo2.connection(), "SELECT count(*) FROM cells").value_or(0) == rows * cols);
+    // The first row is the header row: its cells are in header_cells.
+    CHECK(queryInt(repo2.connection(), "SELECT count(*) FROM cells").value_or(0) == (rows - 1) * cols);
+    CHECK(queryInt(repo2.connection(), "SELECT count(*) FROM header_cells").value_or(0) == cols);
     REQUIRE_OK(repo2.close());
 
     std::printf("[benchmark] %s (%d cells): create %.1f ms, open %.1f ms, single-cell persist %.3f ms\n",
@@ -1332,7 +1368,6 @@ TEST_CASE("A column formula round-trips without the formula engine", "[storage][
         model.resetToNew();
         core::Table& table = model.addTable(model.sheets().front().id, "数据", 0.0, 0.0, 3, 2);
         tableId = table.id();
-        table.options.headerRows = 1;
         table.cellOrCreate(table.rowIdAt(0), table.colIdAt(0)).value = core::CellValue::text("数量");
         table.cellOrCreate(table.rowIdAt(0), table.colIdAt(1)).value = core::CellValue::text("两倍");
         table.cellOrCreate(table.rowIdAt(1), table.colIdAt(0)).value = core::CellValue::number(21);

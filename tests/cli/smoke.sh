@@ -36,10 +36,11 @@ DOC="budget.ousia"
 "$CLI" tables "$DOC" > tables.txt
 expect "a new document holds the starter table" "table  概览::表格  6 x 3" "$(cat tables.txt)"
 
-# The starter table has a header row: its texts name the SQL columns. A
-# formula belongs to a column (doc 04 section 2.1): "total" adds up what came
-# before in its own column and the quantity of its row, for every data row.
-"$CLI" set "$DOC" 表格 A1 qty B1 total C1 note A2 10 A3 20 A4 12.5 C2 hello > /dev/null
+# The starter table has one header row, row 0: its texts name the columns and
+# the SQL columns; the data rows are numbered from 1. A formula belongs to a
+# column (doc 04 section 2.1): "total" adds up what came before in its own
+# column and the quantity of its row, for every data row.
+"$CLI" set "$DOC" 表格 A0 qty B0 total C0 note A1 10 A2 20 A3 12.5 C1 hello > /dev/null
 expect "a formula given to a column by its header title" "column B(total) of 表格: formula set" \
     "$("$CLI" formula "$DOC" 表格 total "= (total\$1 ?? 0) + qty")"
 cells 表格 > cells.tsv
@@ -52,7 +53,7 @@ expect "recalc re-evaluates the formula of every data row" "formulas evaluated: 
 expect "a repeated recalculation changes nothing" "cells changed: 0" "$(sed -n 2p recalc.log)"
 
 # The data rows of a formula column are computed: they take no value.
-refused "a value typed into a formula column" "$CLI" set "$DOC" 表格 B3 5
+refused "a value typed into a formula column" "$CLI" set "$DOC" 表格 B2 5
 # A header title names the column; the column letter does as well.
 expect "a formula given to a column by its letter" "column B(total) of 表格: formula set" \
     "$("$CLI" formula "$DOC" 表格 B "= qty * 2")"
@@ -98,14 +99,14 @@ expect "tables lists the import" "1" "$("$CLI" tables "$DOC" | grep -c '概览::
 # A formula column that reads an imported table by the name of one of its
 # cells: every data row of "total" adds the first amount to the quantity.
 expect "a formula reading another table" "column B(total) of 表格: formula set" \
-    "$("$CLI" formula "$DOC" 表格 total "= costs::B2 + qty")"
+    "$("$CLI" formula "$DOC" 表格 total "= costs::B1 + qty")"
 expect "the named cell reads the same for every row" $'10\t1210\n20\t1220\n12.5\t1212.5' "$(cells 表格 | sed -n 2,4p | cut -f1,2)"
 
 # Clearing the formula turns the column back into a data column, without
 # values; what is typed into it afterwards is a value, "=..." included.
 expect "clearing a column formula" "column B(total) of 表格: formula cleared" "$("$CLI" formula "$DOC" 表格 total --clear)"
 expect "a cleared column holds no values" $'10\t' "$(cells 表格 | sed -n 2p | cut -f1,2)"
-"$CLI" set "$DOC" 表格 B2 "= 1 + 1" > /dev/null
+"$CLI" set "$DOC" 表格 B1 "= 1 + 1" > /dev/null
 expect "a cell holds values only: \"=...\" is text" "= 1 + 1" "$(cells 表格 | sed -n 2p | cut -f2)"
 refused "clearing the formula of a data column" "$CLI" formula "$DOC" 表格 total --clear
 

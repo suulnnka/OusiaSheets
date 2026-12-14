@@ -834,7 +834,8 @@ void FormulaPopupEditor::updatePreview()
         const QString name = QString::fromStdString(sourceText.substr(span.start, span.length));
         read << name + " = " + shownValue(offset, "null", currency);
     }
-    QString line = QString::fromUtf8("第 %1 行预览: ").arg(where_.rowPos + 1);
+    // The row's number is its position in the table.
+    QString line = QString::fromUtf8("第 %1 行预览: ").arg(where_.rowPos);
     if (!read.isEmpty()) {
         line += read.join(QString::fromUtf8(", ")) + QString::fromUtf8(" -> ");
     }

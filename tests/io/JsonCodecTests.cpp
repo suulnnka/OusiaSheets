@@ -36,32 +36,32 @@ TEST_CASE("importJson accepts arrays of objects", "[io][json]")
     REQUIRE(table != nullptr);
 
     // Keys collect in first-seen order across the objects: a, b, then c.
+    // Each is a column, named in the header row.
     CHECK(table->headerRows() == 1);
-    CHECK(table->headerCols() == 1);
     REQUIRE(table->rowCount() == 4); // header row + 3 data rows
-    REQUIRE(table->colCount() == 4); // header column + a, b, c
-    CHECK(table->valueAt(0, 1).text() == "a");
-    CHECK(table->valueAt(0, 2).text() == "b");
-    CHECK(table->valueAt(0, 3).text() == "c");
+    REQUIRE(table->colCount() == 3); // a, b, c
+    CHECK(table->valueAt(0, 0).text() == "a");
+    CHECK(table->valueAt(0, 1).text() == "b");
+    CHECK(table->valueAt(0, 2).text() == "c");
 
-    CHECK(table->valueAt(1, 1).type() == core::CellValueType::Number);
-    CHECK(table->valueAt(1, 1).number() == 1.0);
-    CHECK(table->valueAt(1, 2).text() == "x");
-    CHECK(table->valueAt(2, 1).type() == core::CellValueType::Boolean);
-    CHECK(table->valueAt(2, 2).isEmpty()); // missing key leaves the cell absent
-    CHECK_FALSE(table->hasCell(2, 2));
-    CHECK(table->valueAt(2, 3).type() == core::CellValueType::DateTime);
-    CHECK(table->valueAt(3, 2).text() == "laggard");
-    CHECK(table->valueAt(3, 1).isEmpty());
+    CHECK(table->valueAt(1, 0).type() == core::CellValueType::Number);
+    CHECK(table->valueAt(1, 0).number() == 1.0);
+    CHECK(table->valueAt(1, 1).text() == "x");
+    CHECK(table->valueAt(2, 0).type() == core::CellValueType::Boolean);
+    CHECK(table->valueAt(2, 1).isEmpty()); // missing key leaves the cell absent
+    CHECK_FALSE(table->hasCell(2, 1));
+    CHECK(table->valueAt(2, 2).type() == core::CellValueType::DateTime);
+    CHECK(table->valueAt(3, 1).text() == "laggard");
+    CHECK(table->valueAt(3, 0).isEmpty());
 
     // A key first seen on a later object extends the header row regardless of
     // where it would sort.
     core::Table* order = nullptr;
     REQUIRE(io::importJson(fixture.model, fixture.sheetId, R"([{"b":1},{"a":2}])", "Order", order).ok);
-    CHECK(order->valueAt(0, 1).text() == "b");
-    CHECK(order->valueAt(0, 2).text() == "a");
-    CHECK(order->valueAt(1, 1).number() == 1.0);
-    CHECK(order->valueAt(2, 2).number() == 2.0);
+    CHECK(order->valueAt(0, 0).text() == "b");
+    CHECK(order->valueAt(0, 1).text() == "a");
+    CHECK(order->valueAt(1, 0).number() == 1.0);
+    CHECK(order->valueAt(2, 1).number() == 2.0);
 }
 
 TEST_CASE("importJson accepts arrays of arrays", "[io][json]")
@@ -72,20 +72,20 @@ TEST_CASE("importJson accepts arrays of arrays", "[io][json]")
     REQUIRE(io::importJson(fixture.model, fixture.sheetId, text, "Rows", table).ok);
     REQUIRE(table != nullptr);
     REQUIRE(table->rowCount() == 3);
-    REQUIRE(table->colCount() == 3);
-    CHECK(table->valueAt(0, 1).text() == "h1");
-    CHECK(table->valueAt(0, 2).text() == "h2");
-    CHECK(table->valueAt(1, 1).number() == 1.0);
-    CHECK(table->valueAt(1, 2).number() == 2.5);
-    CHECK(table->valueAt(2, 1).text() == "x");
-    CHECK_FALSE(table->hasCell(2, 2)); // null leaves the cell empty
+    REQUIRE(table->colCount() == 2);
+    CHECK(table->valueAt(0, 0).text() == "h1");
+    CHECK(table->valueAt(0, 1).text() == "h2");
+    CHECK(table->valueAt(1, 0).number() == 1.0);
+    CHECK(table->valueAt(1, 1).number() == 2.5);
+    CHECK(table->valueAt(2, 0).text() == "x");
+    CHECK_FALSE(table->hasCell(2, 1)); // null leaves the cell empty
 
     // A data row may introduce columns beyond the header; they stay unlabelled.
     core::Table* wide = nullptr;
     REQUIRE(io::importJson(fixture.model, fixture.sheetId, R"([["h"],[1,2]])", "Wide", wide).ok);
-    CHECK(wide->colCount() == 3);
-    CHECK(wide->valueAt(0, 2).isEmpty());
-    CHECK(wide->valueAt(1, 2).number() == 2.0);
+    CHECK(wide->colCount() == 2);
+    CHECK(wide->valueAt(0, 1).isEmpty());
+    CHECK(wide->valueAt(1, 1).number() == 2.0);
 }
 
 TEST_CASE("importJson treats a single object as one row", "[io][json]")
@@ -95,16 +95,16 @@ TEST_CASE("importJson treats a single object as one row", "[io][json]")
     REQUIRE(io::importJson(fixture.model, fixture.sheetId, R"({"p":1,"rate":"12.5%","code":"00123"})", "One", table).ok);
     REQUIRE(table != nullptr);
     REQUIRE(table->rowCount() == 2); // header + one data row
-    REQUIRE(table->colCount() == 4); // header column + the three keys
+    REQUIRE(table->colCount() == 3); // the three keys
     // core::Json objects keep their keys sorted, so the columns are ordered
     // code, p, rate.
-    CHECK(table->valueAt(0, 1).text() == "code");
-    CHECK(table->valueAt(0, 2).text() == "p");
-    CHECK(table->valueAt(0, 3).text() == "rate");
-    CHECK(table->valueAt(1, 2).number() == 1.0);
+    CHECK(table->valueAt(0, 0).text() == "code");
+    CHECK(table->valueAt(0, 1).text() == "p");
+    CHECK(table->valueAt(0, 2).text() == "rate");
+    CHECK(table->valueAt(1, 1).number() == 1.0);
 
     // Strings go through the typed-input rules: percents and leading zeros.
-    const core::Cell* rate = table->cell(table->rowIdAt(1), table->colIdAt(3));
+    const core::Cell* rate = table->cell(table->rowIdAt(1), table->colIdAt(2));
     REQUIRE(rate != nullptr);
     CHECK(rate->value.type() == core::CellValueType::Number);
     CHECK(rate->value.number() == Catch::Approx(0.125));
@@ -113,7 +113,7 @@ TEST_CASE("importJson treats a single object as one row", "[io][json]")
     REQUIRE(format != nullptr);
     CHECK(format->kind == core::FormatKind::Percent);
 
-    const core::Cell* code = table->cell(table->rowIdAt(1), table->colIdAt(1));
+    const core::Cell* code = table->cell(table->rowIdAt(1), table->colIdAt(0));
     REQUIRE(code != nullptr);
     CHECK(code->value.type() == core::CellValueType::String);
     CHECK(code->value.text() == "00123");
@@ -163,20 +163,20 @@ TEST_CASE("nested JSON values are stored as JSON text and re-exported", "[io][js
     REQUIRE(io::importJson(fixture.model, fixture.sheetId, text, "Nested", table).ok);
     REQUIRE(table != nullptr);
     REQUIRE(table->rowCount() == 4);
-    REQUIRE(table->colCount() == 2);
+    REQUIRE(table->colCount() == 1);
 
-    const core::Cell* nested = table->cell(table->rowIdAt(1), table->colIdAt(1));
+    const core::Cell* nested = table->cell(table->rowIdAt(1), table->colIdAt(0));
     REQUIRE(nested != nullptr);
     CHECK(nested->value.type() == core::CellValueType::Json);
     CHECK(nested->value.text() == R"({"k":[1,2]})");
-    CHECK_FALSE(table->hasCell(2, 1)); // null stays empty
-    const core::Cell* list = table->cell(table->rowIdAt(3), table->colIdAt(1));
+    CHECK_FALSE(table->hasCell(2, 0)); // null stays empty
+    const core::Cell* list = table->cell(table->rowIdAt(3), table->colIdAt(0));
     REQUIRE(list != nullptr);
     CHECK(list->value.text() == "[3,false]");
 
     // The export emits stored documents as JSON structure, blanks as null.
     CHECK(io::exportJson(*table, false)
-        == R"([{"A":null,"v":{"k":[1,2]}},{"A":null,"v":null},{"A":null,"v":[3,false]}])");
+        == R"([{"v":{"k":[1,2]}},{"v":null},{"v":[3,false]}])");
 }
 
 TEST_CASE("exportJson writes one object per body row", "[io][json]")

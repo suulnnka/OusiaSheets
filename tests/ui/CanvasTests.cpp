@@ -421,9 +421,9 @@ TEST_CASE("typing = opens the column formula editor and committing stores the fo
 
     QWidget* focus = QApplication::focusWidget();
     REQUIRE(focus != nullptr);
-    QTest::keyClicks(focus, "A2 + 1");
+    QTest::keyClicks(focus, "A1 + 1");
     QApplication::processEvents();
-    CHECK(editor->source() == "A2 + 1");
+    CHECK(editor->source() == "A1 + 1");
 
     // Commit: ✓ or Enter emits committed; emit it directly so the test does
     // not depend on the panel's internals.
@@ -432,7 +432,7 @@ TEST_CASE("typing = opens the column formula editor and committing stores the fo
 
     // The column has the formula; each data row of it shows what it computes.
     CHECK(f.table().cols[1].isFormula());
-    CHECK(f.table().cols[1].formulaSource == "A2 + 1");
+    CHECK(f.table().cols[1].formulaSource == "A1 + 1");
     for (int row = 1; row < f.table().rowCount(); ++row) {
         CHECK(f.table().isComputed(row, 1));
         CHECK(f.table().valueAt(row, 1).number() == Catch::Approx(6.0));
@@ -458,7 +458,7 @@ TEST_CASE("the data rows of a formula column edit the formula of the column, not
     QApplication::processEvents();
     CHECK(messages == 1);
     CHECK_FALSE(f.area.isEditing());
-    CHECK(f.table().valueAt(2, 1).number() == Catch::Approx(0.0)); // an empty A3, times two
+    CHECK(f.table().valueAt(2, 1).number() == Catch::Approx(0.0)); // an empty A2, times two
 
     // Delete leaves what the formula computes.
     f.clickCell(1, 1);

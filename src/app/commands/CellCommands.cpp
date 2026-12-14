@@ -55,7 +55,8 @@ void rememberLabel(const ICommand* command, std::string label)
     store[command] = std::move(label);
 }
 
-// "B3" of a cell key, or empty when the table no longer holds the ids.
+// "B3" of a cell key, or empty when the table no longer holds the ids. A
+// row's number is its position: the header row is 0.
 std::string cellPositionLabel(const core::DocumentModel& model, const core::CellKey& key)
 {
     const core::Table* table = model.tableById(key.tableId);
@@ -67,7 +68,7 @@ std::string cellPositionLabel(const core::DocumentModel& model, const core::Cell
     if (rowPos < 0 || colPos < 0) {
         return {};
     }
-    return std::string(core::columnLabel(colPos)) + std::to_string(rowPos + 1);
+    return std::string(core::columnLabel(colPos)) + std::to_string(rowPos);
 }
 
 // Whether the user may type into the cell: the data rows of a formula column
@@ -276,11 +277,15 @@ bool SetColumnFormulaCommand::execute(CommandContext& ctx, std::string& error)
     }
     rememberLabel(this, (source_.empty() ? "清除列公式 " : "编辑列公式 ") + core::columnLabel(table->colPos(column_.colId)));
 
-    // What the column showed goes: undo brings it back.
+    // What the column showed goes: undo brings it back. The header cell is
+    // the column's title and stays what it is.
     previousSource_ = column->formulaSource;
     previousIr_ = column->formulaIr;
     previousCells_.clear();
     for (const core::Table::Row& row : table->rows) {
+        if (table->isHeaderRow(row.id)) {
+            continue;
+        }
         const core::CellKey key{column_.tableId, row.id, column_.colId};
         if (isComputedCell(*table, key) || previousSource_.empty()) {
             const std::optional<core::Cell> captured = capturedCell(*table, key);

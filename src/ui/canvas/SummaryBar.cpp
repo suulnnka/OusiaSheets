@@ -200,8 +200,9 @@ QString SummaryBar::rangeText(const CellRange& range, int rowCount, int colCount
     if (allRows) {
         return first == last ? first : first + ":" + last;
     }
-    const QString top = QString::number(range.row1 + 1);
-    const QString bottom = QString::number(range.row2 + 1);
+    // A row's number is its position: the header row is 0.
+    const QString top = QString::number(range.row1);
+    const QString bottom = QString::number(range.row2);
     if (allColumns) {
         return top == bottom ? top : top + ":" + bottom;
     }

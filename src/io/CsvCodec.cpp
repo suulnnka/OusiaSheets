@@ -304,7 +304,8 @@ core::Status importDelimited(core::DocumentModel& model, const core::EntityId sh
         return parsed;
     }
     // The parsed rectangle maps directly onto the table: the first CSV line
-    // becomes the header row and the first CSV column the header column.
+    // becomes the header row (row 0, the column titles), the rest the data
+    // rows. Without a header line they all are data rows.
     std::vector<std::vector<ImportedCell>> cells;
     cells.reserve(data.rows.size());
     for (auto& row : data.rows) {
@@ -315,8 +316,7 @@ core::Status importDelimited(core::DocumentModel& model, const core::EntityId sh
         }
         cells.push_back(std::move(cellsRow));
     }
-    const int bands = format.hasHeader ? 1 : 0;
-    return attachImportedTable(model, sheetId, name, bands, bands, std::move(cells), outTable);
+    return attachImportedTable(model, sheetId, name, format.hasHeader, std::move(cells), outTable);
 }
 
 std::string exportDelimited(const core::Grid& grid, const char separator, const bool formatted,

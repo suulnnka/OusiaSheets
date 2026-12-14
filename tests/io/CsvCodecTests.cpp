@@ -254,7 +254,7 @@ TEST_CASE("encodeDelimited quotes only when necessary and round-trips", "[io][cs
     }
 }
 
-TEST_CASE("importDelimited creates a typed table with header bands", "[io][csv]")
+TEST_CASE("importDelimited creates a typed table with one header row", "[io][csv]")
 {
     ImportFixture fixture;
     core::Table* table = nullptr;
@@ -264,12 +264,11 @@ TEST_CASE("importDelimited creates a typed table with header bands", "[io][csv]"
 
     CHECK(table->name() == "Imported");
     CHECK(table->headerRows() == 1);
-    CHECK(table->headerCols() == 1);
     REQUIRE(table->rowCount() == 2);
     REQUIRE(table->colCount() == 5);
 
-    // Header line fills the header row (corner cell first), the first CSV
-    // column becomes the header column of the body rows.
+    // The header line names the columns, one column per CSV field; there is
+    // no header column: the first field is a column like the others.
     CHECK(table->valueAt(0, 0).text() == "name");
     CHECK(table->valueAt(0, 1).text() == "amount");
     CHECK(table->valueAt(1, 0).text() == "alice");
@@ -362,13 +361,13 @@ TEST_CASE("percent input receives the default percent format", "[io][csv]")
     core::Table* table = nullptr;
     const io::DelimitedFormat noHeader{.separator = 0, .hasHeader = false};
     REQUIRE(io::importDelimited(fixture.model, fixture.sheetId, "12.5%\n7,0\n", noHeader, "Rates", table).ok);
-    // hasHeader == false: no bands, all rows are body rows.
-    CHECK(table->headerRows() == 0);
-    CHECK(table->headerCols() == 0);
-    REQUIRE(table->rowCount() == 2);
+    // hasHeader == false: every line is data, under an empty header row.
+    CHECK(table->headerRows() == 1);
+    REQUIRE(table->rowCount() == 3);
     REQUIRE(table->colCount() == 2);
+    CHECK(table->valueAt(0, 0).isEmpty());
 
-    const core::Cell* percent = table->cell(table->rowIdAt(0), table->colIdAt(0));
+    const core::Cell* percent = table->cell(table->rowIdAt(1), table->colIdAt(0));
     REQUIRE(percent != nullptr);
     CHECK(percent->value.type() == core::CellValueType::Number);
     CHECK(percent->value.number() == Catch::Approx(0.125));
@@ -378,23 +377,23 @@ TEST_CASE("percent input receives the default percent format", "[io][csv]")
     CHECK(format->kind == core::FormatKind::Percent);
 
     // Neighbouring plain numbers are not affected.
-    const core::Cell* plain = table->cell(table->rowIdAt(1), table->colIdAt(0));
+    const core::Cell* plain = table->cell(table->rowIdAt(2), table->colIdAt(0));
     REQUIRE(plain != nullptr);
     CHECK(plain->formatId == 0);
 }
 
-TEST_CASE("hasHeader == false imports without header bands", "[io][csv]")
+TEST_CASE("hasHeader == false imports under an empty header row", "[io][csv]")
 {
     ImportFixture fixture;
     core::Table* table = nullptr;
     io::DelimitedFormat format;
     format.hasHeader = false;
     REQUIRE(io::importDelimited(fixture.model, fixture.sheetId, "a,b\n1,2\n", format, "Raw", table).ok);
-    CHECK(table->headerRows() == 0);
-    CHECK(table->headerCols() == 0);
-    REQUIRE(table->rowCount() == 2);
-    CHECK(table->valueAt(0, 0).text() == "a");
-    CHECK(table->valueAt(1, 1).number() == 2.0);
+    CHECK(table->headerRows() == 1);
+    REQUIRE(table->rowCount() == 3);
+    CHECK(table->columnTitle(0) == ""); // the titles are the user's to fill in
+    CHECK(table->valueAt(1, 0).text() == "a");
+    CHECK(table->valueAt(2, 1).number() == 2.0);
     CHECK(table->bodyRowCount() == 2);
 }
 

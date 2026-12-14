@@ -144,8 +144,9 @@ private:
     core::Status persistAndAnnounce(std::vector<core::DocumentChangeEvent>& events);
     void announce(std::vector<core::DocumentChangeEvent>& events);
     void finishDocumentLoad();
-    // Tells, once, that the file opened was of the old format and its
-    // single-cell formulas became values.
+    // Tells, once, what the migrations did to the file opened: the old
+    // format's single-cell formulas became values; its header bands became
+    // the one fixed header row of every table.
     void reportConvertedFormulas();
     void onSliceTimer();
 

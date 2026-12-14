@@ -13,7 +13,6 @@
 
 class QAction;
 class QCloseEvent;
-class QComboBox;
 class QSplitter;
 
 namespace ousia::app {
@@ -32,7 +31,8 @@ class SummaryBar;
 // The application window (PRD section 2): the menu bar, the toolbar with the
 // sheet tabs below it, the canvas (or a tool page) with the inspector on its
 // right, and the summary bar. It wires them to the session and runs what the
-// menus, the toolbar and the shortcuts ask for.
+// menus, the toolbar and the shortcuts ask for. What can go onto the canvas is
+// inserted from the 插入 menu; the toolbar holds only the tools.
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
@@ -58,7 +58,7 @@ public:
     // "recalculateNow", "exportCsv", "exportJson", "exportPdf", "exportPng",
     // "exportSvg", "importFile", "about", "shortcuts", "newSheet",
     // "renameSheet", "duplicateSheet", "deleteSheet", "exportSheetCsv",
-    // "hideRows", "hideCols", "showRows", "showCols", "toHeaderRows", "toFooterRows", "toBodyRows",
+    // "hideRows", "hideCols", "showRows", "showCols", "toFooterRows", "toBodyRows",
     // "sortAscending", "sortDescending", "bringToFront", "sendToBack",
     // "bringForward", "sendBackward", "lockObjects", "unlockObjects",
     // "duplicateObjects", "editColumnFormula", "clearColumnFormula". Null when unknown.
@@ -110,8 +110,9 @@ private:
     void updateActions();
     void showMessages(const QString& text);
 
+    // *icon*, when given, names one of objectIcon()'s kinds for the action.
     QAction* addMenuAction(QMenu* menu, const QString& name, const QString& text, const QKeySequence& shortcut = {},
-        bool checkable = false);
+        bool checkable = false, const QString& icon = {});
     // The table that has the focus, if it is an editable one.
     core::Table* focusTable() const;
     // The keys of the selected cells, in row-major order.
@@ -155,7 +156,7 @@ private:
     // ---- rows and columns -----------------------------------------------------------------
     void setAxisHidden(bool rows); // false: columns
     void showHiddenAxis(bool rows);
-    void convertRowsToBand(const QString& band); // header | footer | body
+    void convertRowsToBand(const QString& band); // footer | body
     void sortByColumn(bool descending);
     // The formula of the selected column, or of the column of the current
     // cell: a formula is a property of the column (doc 04 section 2.1).
@@ -176,11 +177,9 @@ private:
     SqlWorkbenchView* sqlWorkbench_ = nullptr;
     ClipboardService* clipboard_ = nullptr;
     SummaryBar* summary_ = nullptr;
-    QComboBox* zoomBox_ = nullptr;
     QHash<QString, QAction*> actions_;
     // The sheet a tool page took the place of.
     core::EntityId lastSheet_ = core::kInvalidId;
-    bool updatingZoom_ = false;
     bool editing_ = false;
 };
 

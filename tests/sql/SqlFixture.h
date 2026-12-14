@@ -35,9 +35,9 @@ inline void clearSheet(core::DocumentModel& model, core::EntityId sheetId)
 
 // Shared fixture (doc 06 section 3.2 example data):
 //   sheet "2026明细": 销售明细, 税率配置, 月度汇总 and the 汇总结果 query table
-//   sheet "配置":     模板 (two header rows, footer, hidden + filtered rows,
-//                      duplicate and empty header cells) and 类型表 (one cell
-//                      of every value type)
+//   sheet "配置":     模板 (a footer row, hidden + filtered rows, duplicate
+//                      and empty header cells) and 类型表 (one cell of every
+//                      value type)
 struct Fixture {
     core::DocumentModel model;
     core::EntityId sheetMain = core::kInvalidId;   // "2026明细"
@@ -103,33 +103,29 @@ struct Fixture {
         };
         model.setQueryResult(attachedQuery.id(), std::move(queryResult));
 
-        // ---- 模板: bands, hidden/filtered rows, header name quirks --------
-        // Last header row wins: columns become 金额, 金额_2, C (empty header),
-        // 数量. The first header row carries different text on purpose.
-        // Body rows: position 2 (visible), 3 (hidden, holds the #DIV/0! cell
-        // at B4), 4 (filtered out). Footer holds 合计 / 99.
-        templateId = model.addTable(sheetConfig, "模板", 40.0, 40.0, 6, 4).id();
-        model.tableById(templateId)->options.headerRows = 2;
+        // ---- 模板: footer, hidden/filtered rows, header name quirks --------
+        // The one header row: its duplicate titles become 金额 and 金额_2,
+        // the empty one the column letter C. Body rows: position 1 (visible),
+        // 2 (hidden, holds the #DIV/0! cell at B3), 3 (filtered out). The
+        // footer holds 合计 / 99.
+        templateId = model.addTable(sheetConfig, "模板", 40.0, 40.0, 5, 4).id();
         model.tableById(templateId)->options.footerRows = 1;
         setRow(model, templateId, 0,
-            {core::CellValue::text("旧金额"), core::CellValue::text("旧金额"), core::CellValue::text("旧备注"),
-                core::CellValue::text("备注列")});
-        setRow(model, templateId, 1,
             {core::CellValue::text("金额"), core::CellValue::text("金额"), core::CellValue{},
                 core::CellValue::text("数量")});
-        setRow(model, templateId, 2,
+        setRow(model, templateId, 1,
             {core::CellValue::number(10), core::CellValue::number(20), core::CellValue::text("甲"),
                 core::CellValue::number(7)});
-        setRow(model, templateId, 3,
+        setRow(model, templateId, 2,
             {core::CellValue::number(40), core::CellValue::error(core::ErrorCode::DivByZero),
                 core::CellValue::text("乙"), core::CellValue::number(8)});
-        setRow(model, templateId, 4,
+        setRow(model, templateId, 3,
             {core::CellValue::number(30), core::CellValue{}, core::CellValue::text("丙"),
                 core::CellValue::number(9)});
-        setRow(model, templateId, 5,
+        setRow(model, templateId, 4,
             {core::CellValue::text("合计"), core::CellValue{}, core::CellValue::number(99), core::CellValue{}});
-        model.setRowHidden(templateId, 3, true);
-        model.setRowFilteredOut(templateId, 4, true);
+        model.setRowHidden(templateId, 2, true);
+        model.setRowFilteredOut(templateId, 3, true);
 
         // ---- 类型表: one cell of every value type -------------------------
         typeId = model.addTable(sheetConfig, "类型表", 40.0, 320.0, 3, 12).id();

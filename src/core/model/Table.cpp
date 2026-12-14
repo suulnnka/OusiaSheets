@@ -198,12 +198,7 @@ EntityId Table::colIdAt(int colPos) const
 
 int Table::headerRows() const
 {
-    return std::clamp(options.headerRows, 0, rowCount());
-}
-
-int Table::headerCols() const
-{
-    return std::clamp(options.headerCols, 0, colCount());
+    return rows.empty() ? 0 : 1;
 }
 
 int Table::footerRows() const
@@ -211,9 +206,15 @@ int Table::footerRows() const
     return std::clamp(options.footerRows, 0, std::max(0, rowCount() - headerRows()));
 }
 
+bool Table::isHeaderRow(EntityId rowId) const
+{
+    return !rows.empty() && rows.front().id == rowId;
+}
+
 bool Table::isRowHidden(int rowPos) const
 {
-    return rowPos >= 0 && rowPos < rowCount() && rows[static_cast<std::size_t>(rowPos)].hidden;
+    // The header row is always shown.
+    return rowPos > kHeaderRow && rowPos < rowCount() && rows[static_cast<std::size_t>(rowPos)].hidden;
 }
 
 bool Table::isColHidden(int colPos) const
@@ -231,7 +232,11 @@ bool Table::hasCell(int rowPos, int colPos) const
     if (rowPos < 0 || rowPos >= rowCount() || colPos < 0 || colPos >= colCount()) {
         return false;
     }
-    return rows[static_cast<std::size_t>(rowPos)].cells.count(cols[static_cast<std::size_t>(colPos)].id) != 0;
+    const Column& column = cols[static_cast<std::size_t>(colPos)];
+    if (rowPos == kHeaderRow) {
+        return !column.header.isBlank();
+    }
+    return rows[static_cast<std::size_t>(rowPos)].cells.count(column.id) != 0;
 }
 
 const CellValue& Table::valueAt(int rowPos, int colPos) const
@@ -239,8 +244,12 @@ const CellValue& Table::valueAt(int rowPos, int colPos) const
     if (rowPos < 0 || rowPos >= rowCount() || colPos < 0 || colPos >= colCount()) {
         return emptyValue();
     }
+    const Column& column = cols[static_cast<std::size_t>(colPos)];
+    if (rowPos == kHeaderRow) {
+        return column.header.value;
+    }
     const auto& cells = rows[static_cast<std::size_t>(rowPos)].cells;
-    const auto it = cells.find(cols[static_cast<std::size_t>(colPos)].id);
+    const auto it = cells.find(column.id);
     return it == cells.end() ? emptyValue() : it->second.value;
 }
 
@@ -249,13 +258,24 @@ std::int32_t Table::formatIdAt(int rowPos, int colPos) const
     if (rowPos < 0 || rowPos >= rowCount() || colPos < 0 || colPos >= colCount()) {
         return 0;
     }
+    const Column& column = cols[static_cast<std::size_t>(colPos)];
+    if (rowPos == kHeaderRow) {
+        return column.header.formatId;
+    }
     const auto& cells = rows[static_cast<std::size_t>(rowPos)].cells;
-    const auto it = cells.find(cols[static_cast<std::size_t>(colPos)].id);
+    const auto it = cells.find(column.id);
     return it == cells.end() ? 0 : it->second.formatId;
 }
 
 const Cell* Table::cell(EntityId rowId, EntityId colId) const
 {
+    const Column* column = this->column(colId);
+    if (column == nullptr) {
+        return nullptr;
+    }
+    if (isHeaderRow(rowId)) {
+        return column->header.isBlank() ? nullptr : &column->header;
+    }
     const int pos = rowPos(rowId);
     if (pos < 0) {
         return nullptr;
@@ -283,10 +303,19 @@ Table::Column* Table::column(EntityId colId)
 
 Cell& Table::cellOrCreate(EntityId rowId, EntityId colId)
 {
+    Column* column = this->column(colId);
+    if (column == nullptr) {
+        // Unknown columns cannot be stored; hand back a scratch cell so
+        // callers that ignore the result stay well-defined.
+        static thread_local Cell kScratch;
+        kScratch = Cell{};
+        return kScratch;
+    }
+    if (isHeaderRow(rowId)) {
+        return column->header;
+    }
     const int pos = rowPos(rowId);
     if (pos < 0) {
-        // Unknown rows cannot be stored; hand back a scratch cell so callers
-        // that ignore the result stay well-defined.
         static thread_local Cell kScratch;
         kScratch = Cell{};
         return kScratch;
@@ -296,6 +325,12 @@ Cell& Table::cellOrCreate(EntityId rowId, EntityId colId)
 
 void Table::pruneCell(EntityId rowId, EntityId colId)
 {
+    if (Column* column = this->column(colId); column != nullptr && isHeaderRow(rowId)) {
+        if (column->header.isBlank()) {
+            column->header = Cell{};
+        }
+        return;
+    }
     const int pos = rowPos(rowId);
     if (pos < 0) {
         return;
@@ -309,6 +344,10 @@ void Table::pruneCell(EntityId rowId, EntityId colId)
 
 void Table::eraseCell(EntityId rowId, EntityId colId)
 {
+    if (Column* column = this->column(colId); column != nullptr && isHeaderRow(rowId)) {
+        column->header = Cell{};
+        return;
+    }
     const int pos = rowPos(rowId);
     if (pos >= 0) {
         rows[static_cast<std::size_t>(pos)].cells.erase(colId);
@@ -385,13 +424,9 @@ int Table::lastUsedRow() const
 
 EntityId Table::columnByTitle(std::string_view title) const
 {
-    if (options.headerRows <= 0) {
-        return kInvalidId;
-    }
-    const EntityId headerRow = rowIdAt(headerRows() - 1);
     for (const auto& column : cols) {
-        const Cell* header = cell(headerRow, column.id);
-        if (header != nullptr && header->value.type() == CellValueType::String && header->value.text() == title) {
+        const CellValue& header = column.header.value;
+        if (header.type() == CellValueType::String && header.text() == title) {
             return column.id;
         }
     }
@@ -400,10 +435,10 @@ EntityId Table::columnByTitle(std::string_view title) const
 
 std::string Table::columnTitle(int colPos) const
 {
-    if (options.headerRows <= 0 || colPos < 0 || colPos >= colCount()) {
+    if (colPos < 0 || colPos >= colCount()) {
         return {};
     }
-    const CellValue& value = valueAt(headerRows() - 1, colPos);
+    const CellValue& value = cols[static_cast<std::size_t>(colPos)].header.value;
     if (value.isEmpty()) {
         return {};
     }
@@ -465,7 +500,9 @@ void Table::renumberColumns()
 
 Table::Row& Table::insertRow(int pos, EntityId id)
 {
-    pos = std::clamp(pos, 0, rowCount());
+    // The first row of an empty table is its header row; every other row goes
+    // in at or below the header.
+    pos = std::clamp(pos, rows.empty() ? kHeaderRow : kHeaderRow + 1, rowCount());
     const std::int64_t key = insertionKey(rows, pos, kOrderKeyStep, [this] { renumberRows(); });
     Row& row = *rows.insert(rows.begin() + pos, Row{});
     row.id = id;
@@ -489,7 +526,8 @@ Table::Column& Table::insertColumn(int pos, EntityId id)
 
 std::vector<EntityId> Table::eraseRows(int pos, int count)
 {
-    pos = std::clamp(pos, 0, rowCount());
+    // The header row stays, whatever the range asks for.
+    pos = std::clamp(pos, rows.empty() ? 0 : kHeaderRow + 1, rowCount());
     count = std::clamp(count, 0, rowCount() - pos);
     std::vector<EntityId> removed;
     removed.reserve(static_cast<std::size_t>(count));
@@ -519,6 +557,14 @@ std::vector<EntityId> Table::eraseColumns(int pos, int count)
 
 void Table::moveRows(int fromPos, int count, int toPos)
 {
+    if (rows.empty()) {
+        return;
+    }
+    // A block of the data and footer rows moves among them; the header row
+    // stays on top.
+    fromPos = std::clamp(fromPos, kHeaderRow + 1, rowCount());
+    count = std::clamp(count, 0, rowCount() - fromPos);
+    toPos = std::clamp(toPos, kHeaderRow + 1, rowCount());
     moveBlock(rows, rowKeys_, fromPos, count, toPos, kOrderKeyStep, [this] { renumberRows(); });
 }
 
@@ -529,6 +575,11 @@ void Table::moveColumns(int fromPos, int count, int toPos)
 
 void Table::reorderRows(const std::vector<EntityId>& rowIdsInOrder)
 {
+    // The header row stays first: an order that starts with another row is
+    // not applied at all.
+    if (!rows.empty() && (rowIdsInOrder.empty() || rowIdsInOrder.front() != rows.front().id)) {
+        return;
+    }
     reorder(rows, rowIdsInOrder, [this] { renumberRows(); });
 }
 

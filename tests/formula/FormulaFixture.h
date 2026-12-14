@@ -6,10 +6,10 @@
 #include <string_view>
 
 // A document with one table "数据" of 10 rows and 6 columns, and a formula
-// engine on top of it. The first row is a header row: A1 is the header of
-// column A, and its first data row is row 2. The headers of the first four
-// columns name them in formulas (doc 04 section 2.2); column E has no title
-// and is named by its letter, column F's title needs brackets.
+// engine on top of it. The first row is the header row, row 0: A0 is the
+// header of column A, and its first data row is row 1. The headers of the
+// first four columns name them in formulas (doc 04 section 2.2); column E has
+// no title and is named by its letter, column F's title needs brackets.
 struct FormulaFixture {
     ousia::core::DocumentModel model;
     std::unique_ptr<ousia::formula::FormulaEngine> engine;
@@ -25,8 +25,6 @@ struct FormulaFixture {
         sheetId = model.sheets().front().id;
         table = &model.addTable(sheetId, "数据", 0.0, 0.0, 10, 6);
         tableId = table->id();
-        table->options.headerRows = 1;
-        table->options.headerCols = 0;
         setTitle(0, "数量");
         setTitle(1, "单价");
         setTitle(2, "金额");

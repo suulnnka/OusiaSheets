@@ -114,8 +114,8 @@ TEST_CASE("Column names use header text, letters and dedup suffixes", "[sql][col
     CHECK(ousia::sqltest::numberAt(run, 0, 1) == 20);
     CHECK(ousia::sqltest::textAt(run, 1, 2) == "乙");
 
-    // The discarded first header row is not registered as a column name.
-    CHECK(engine.run("SELECT \"旧金额\" FROM \"模板\"").error.kind == SqlErrorKind::NoSuchTable);
+    // Only the header row names the columns: text further down does not.
+    CHECK(engine.run("SELECT \"合计\" FROM \"模板\"").error.kind == SqlErrorKind::NoSuchTable);
 }
 
 TEST_CASE("Hidden columns carry row numbers and positional aliases", "[sql][columns]")
@@ -124,11 +124,12 @@ TEST_CASE("Hidden columns carry row numbers and positional aliases", "[sql][colu
     SqlQueryEngine engine;
     REQUIRE(engine.refreshSchema(fixture.model));
 
-    // _row_index is the 1-based visual row number (header row = 1); the two
-    // header rows and the footer row are not part of the table.
+    // _row_index is the grid's row number. The header row is 0 and is not a
+    // row of the table, as little as the footer row is: the body rows are
+    // 1, 2, 3.
     SqlRun run = engine.run("SELECT \"_row_index\" FROM \"模板\" ORDER BY rowid");
     REQUIRE(run.ok());
-    CHECK(numberColumn(run, 0) == std::vector<double>{3, 4, 5});
+    CHECK(numberColumn(run, 0) == std::vector<double>{1, 2, 3});
 
     // _col_<letter> aliases a grid column stably, bypassing header names.
     run = engine.run("SELECT \"_col_A\", \"_col_B\", \"_col_C\" FROM \"模板\" ORDER BY rowid");
@@ -137,36 +138,36 @@ TEST_CASE("Hidden columns carry row numbers and positional aliases", "[sql][colu
     CHECK(ousia::sqltest::numberAt(run, 0, 0) == 10);
     CHECK(ousia::sqltest::numberAt(run, 0, 1) == 20);
     CHECK(ousia::sqltest::textAt(run, 1, 2) == "乙");
-    CHECK(ousia::sqltest::isNullAt(run, 1, 1)); // the error cell at B4
+    CHECK(ousia::sqltest::isNullAt(run, 1, 1)); // the error cell at B3
     CHECK(run.output.warnings.size() == 1);
 
     // Explicit hidden columns also filter and seek.
-    run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE \"_row_index\" = 4");
+    run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE \"_row_index\" = 3");
     REQUIRE(run.ok());
     REQUIRE(run.output.rows.size() == 1);
     CHECK(ousia::sqltest::numberAt(run, 0, 0) == 200);
 }
 
-TEST_CASE("rowid is the visual row number of the grid", "[sql][rowid]")
+TEST_CASE("rowid is the row number of the grid", "[sql][rowid]")
 {
     ousia::sqltest::Fixture fixture;
     SqlQueryEngine engine;
     REQUIRE(engine.refreshSchema(fixture.model));
 
-    // Body rows start at rowid 3 (two header rows above).
-    SqlRun run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE rowid = 3");
+    // The data rows start at row 1, under the header row.
+    SqlRun run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE rowid = 2");
     REQUIRE(run.ok());
     REQUIRE(run.output.rows.size() == 1);
     CHECK(ousia::sqltest::numberAt(run, 0, 0) == 100);
 
-    // Header rows do not exist as rows of the virtual table.
-    run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE rowid = 1");
+    // The header row, number 0, does not exist as a row of the virtual table.
+    run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE rowid = 0");
     REQUIRE(run.ok());
     CHECK(run.output.rows.empty());
 
-    // rowid IN (...) seeks each element; rowid 1 is skipped, rowid 5 is the
-    // last body row.
-    run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE rowid IN (1, 5) ORDER BY rowid");
+    // rowid IN (...) seeks each element; rowid 0 is skipped, rowid 4 is the
+    // last data row.
+    run = engine.run("SELECT \"单价\" FROM \"销售明细\" WHERE rowid IN (0, 4) ORDER BY rowid");
     REQUIRE(run.ok());
     REQUIRE(run.output.rows.size() == 1);
     CHECK(ousia::sqltest::numberAt(run, 0, 0) == 200);
@@ -278,7 +279,7 @@ TEST_CASE("Error cells map to NULL and report one warning per cell", "[sql][valu
     CHECK(ousia::sqltest::isNullAt(run, 1, 0));
     CHECK(ousia::sqltest::isNullAt(run, 2, 0));
     REQUIRE(run.output.warnings.size() == 1);
-    CHECK(run.output.warnings.at(0).find("配置::模板::B4") != std::string::npos);
+    CHECK(run.output.warnings.at(0).find("配置::模板::B3") != std::string::npos);
     CHECK(run.output.warnings.at(0).find("#DIV/0!") != std::string::npos);
     CHECK(run.output.warnings.at(0).find("已按 NULL 处理") != std::string::npos);
 

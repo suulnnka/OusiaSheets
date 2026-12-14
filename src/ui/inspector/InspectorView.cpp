@@ -90,8 +90,9 @@ core::CellStyle composeStyle(const core::DocumentModel& model, const core::Table
         if (const core::CellStyle* rowStyle = styles.find(record.styleId)) {
             overlayStyle(style, *rowStyle);
         }
-        if (const auto found = record.cells.find(table.colIdAt(col)); found != record.cells.end()) {
-            if (const core::CellStyle* own = styles.find(found->second.styleId)) {
+        // The cell's own style, the header cell of the column included.
+        if (const core::Cell* cell = table.cell(record.id, table.colIdAt(col)); cell != nullptr) {
+            if (const core::CellStyle* own = styles.find(cell->styleId)) {
                 overlayStyle(style, *own);
             }
         }
@@ -232,13 +233,10 @@ struct InspectorState {
 
     // 表格
     QLineEdit* tableNameEdit = nullptr;
-    QSpinBox* headerRowsSpin = nullptr;
-    QSpinBox* headerColsSpin = nullptr;
     QSpinBox* footerRowsSpin = nullptr;
     SwitchButton* showTitleSwitch = nullptr;
     SwitchButton* alternatingSwitch = nullptr;
     SwitchButton* freezeRowsSwitch = nullptr;
-    SwitchButton* freezeColsSwitch = nullptr;
     SwitchButton* gridHSwitch = nullptr;
     SwitchButton* gridVSwitch = nullptr;
     std::vector<StyleThumbButton*> styleThumbs;
@@ -684,18 +682,7 @@ static void buildTablePage(InspectorView* view)
     s.tableNameEdit = new QLineEdit(content);
     s.tableNameEdit->setObjectName("tableNameEdit");
     grid->addWidget(s.tableNameEdit, row++, 1);
-    grid->addWidget(fieldLabel("标题行", content), row, 0);
-    s.headerRowsSpin = new QSpinBox(content);
-    s.headerRowsSpin->setObjectName("headerRowsSpin");
-    s.headerRowsSpin->setRange(0, core::Table::kMaxHeaderRows);
-    s.headerRowsSpin->setAlignment(Qt::AlignCenter);
-    grid->addWidget(wrapStepper(s.headerRowsSpin, content), row++, 1);
-    grid->addWidget(fieldLabel("标题列", content), row, 0);
-    s.headerColsSpin = new QSpinBox(content);
-    s.headerColsSpin->setObjectName("headerColsSpin");
-    s.headerColsSpin->setRange(0, core::Table::kMaxHeaderCols);
-    s.headerColsSpin->setAlignment(Qt::AlignCenter);
-    grid->addWidget(wrapStepper(s.headerColsSpin, content), row++, 1);
+    // Every table has exactly one header row, row 0: nothing to set there.
     grid->addWidget(fieldLabel("表尾行", content), row, 0);
     s.footerRowsSpin = new QSpinBox(content);
     s.footerRowsSpin->setObjectName("footerRowsSpin");
@@ -719,7 +706,6 @@ static void buildTablePage(InspectorView* view)
     s.showTitleSwitch = addSwitch("表格名称", "showTitleSwitch");
     s.alternatingSwitch = addSwitch("交替行颜色", "alternatingSwitch");
     s.freezeRowsSwitch = addSwitch("冻结标题行", "freezeRowsSwitch");
-    s.freezeColsSwitch = addSwitch("冻结标题列", "freezeColsSwitch");
     layout->addLayout(switches);
 
     layout->addWidget(sectionHeading("网格选项", content));
@@ -750,13 +736,10 @@ static void buildTablePage(InspectorView* view)
     s.tablePage = makeScroller(content);
 
     QObject::connect(s.tableNameEdit, &QLineEdit::editingFinished, view, [view] { applyTableName(view); });
-    QObject::connect(s.headerRowsSpin, &QSpinBox::valueChanged, view, [view] { applyTableOptions(view); });
-    QObject::connect(s.headerColsSpin, &QSpinBox::valueChanged, view, [view] { applyTableOptions(view); });
     QObject::connect(s.footerRowsSpin, &QSpinBox::valueChanged, view, [view] { applyTableOptions(view); });
     QObject::connect(s.showTitleSwitch, &SwitchButton::toggled, view, [view] { applyTableOptions(view); });
     QObject::connect(s.alternatingSwitch, &SwitchButton::toggled, view, [view] { applyTableOptions(view); });
     QObject::connect(s.freezeRowsSwitch, &SwitchButton::toggled, view, [view] { applyTableOptions(view); });
-    QObject::connect(s.freezeColsSwitch, &SwitchButton::toggled, view, [view] { applyTableOptions(view); });
     QObject::connect(s.gridHSwitch, &SwitchButton::toggled, view, [view] { applyTableOptions(view); });
     QObject::connect(s.gridVSwitch, &SwitchButton::toggled, view, [view] { applyTableOptions(view); });
 }
@@ -783,13 +766,10 @@ static void applyTableOptions(InspectorView* view)
         return;
     }
     core::Table::Options options = table->options;
-    options.headerRows = s.headerRowsSpin->value();
-    options.headerCols = s.headerColsSpin->value();
     options.footerRows = s.footerRowsSpin->value();
     options.showTitle = s.showTitleSwitch->isChecked();
     options.alternatingRows = s.alternatingSwitch->isChecked();
     options.freezeHeaderRows = s.freezeRowsSwitch->isChecked();
-    options.freezeHeaderCols = s.freezeColsSwitch->isChecked();
     options.theme.showHorizontalGrid = s.gridHSwitch->isChecked();
     options.theme.showVerticalGrid = s.gridVSwitch->isChecked();
     applyCommand(view, std::make_unique<app::SetTableOptionsCommand>(table->id(), options));
@@ -816,13 +796,10 @@ static void refreshTablePage(InspectorView* view)
     if (table != nullptr) {
         const core::Table::Options& options = table->options;
         s.tableNameEdit->setText(QString::fromStdString(table->name()));
-        s.headerRowsSpin->setValue(options.headerRows);
-        s.headerColsSpin->setValue(options.headerCols);
         s.footerRowsSpin->setValue(options.footerRows);
         s.showTitleSwitch->setChecked(options.showTitle);
         s.alternatingSwitch->setChecked(options.alternatingRows);
         s.freezeRowsSwitch->setChecked(options.freezeHeaderRows);
-        s.freezeColsSwitch->setChecked(options.freezeHeaderCols);
         s.gridHSwitch->setChecked(options.theme.showHorizontalGrid);
         s.gridVSwitch->setChecked(options.theme.showVerticalGrid);
 

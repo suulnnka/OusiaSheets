@@ -1,5 +1,7 @@
 #include "storage/SchemaMigrator.h"
 
+#include "core/model/Table.h"
+
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -14,10 +16,12 @@ namespace ousia::storage {
 namespace {
 
 // The schema DDL (doc 03 section 4), verbatim: every CHECK constraint,
-// default and index is part of the file format. The two versions differ only
-// in where a formula lives: version 1 kept it on the cell, version 2 — the
-// current one — on the column, with the cell holding nothing but the cached
-// result of a formula column's data row.
+// default and index is part of the file format. The versions differ in what
+// a table's bands look like and where a formula lives: version 1 kept the
+// formula on the cell, version 2 — on the column, with the cell holding
+// nothing but the cached result of a formula column's data row; version 3 —
+// the current one — gives every table exactly one header row, row 0, whose
+// cells live in header_cells apart from the data, and has no header columns.
 constexpr std::string_view kSharedDdlHead = R"SQL(
 CREATE TABLE document_meta (
     key         TEXT PRIMARY KEY NOT NULL,
@@ -73,7 +77,11 @@ CREATE TABLE cell_formats (
     )),
     options_json TEXT    NOT NULL DEFAULT '{}'
 );
+)SQL";
 
+// The table record up to version 2: header rows and columns were bands of
+// variable size.
+constexpr std::string_view kV2TableRecord = R"SQL(
 CREATE TABLE tables (
     object_id          INTEGER PRIMARY KEY REFERENCES canvas_objects(id) ON DELETE CASCADE,
     header_rows        INTEGER NOT NULL DEFAULT 1 CHECK (header_rows BETWEEN 0 AND 5),
@@ -89,7 +97,27 @@ CREATE TABLE tables (
     sort_rules_json    TEXT    NOT NULL DEFAULT '[]',
     filter_rules_json  TEXT    NOT NULL DEFAULT '[]'
 );
+)SQL";
 
+// The table record since version 3: the header row is fixed (row 0), only
+// the footer band is still counted.
+constexpr std::string_view kV3TableRecord = R"SQL(
+CREATE TABLE tables (
+    object_id          INTEGER PRIMARY KEY REFERENCES canvas_objects(id) ON DELETE CASCADE,
+    -- 标题行固定为第 0 行（单元格在 header_cells 中），这里只有表尾行数
+    footer_rows        INTEGER NOT NULL DEFAULT 0 CHECK (footer_rows BETWEEN 0 AND 5),
+    freeze_header_rows INTEGER NOT NULL DEFAULT 0,
+    show_title         INTEGER NOT NULL DEFAULT 1,
+    alternating_rows   INTEGER NOT NULL DEFAULT 1,
+    default_row_height REAL    NOT NULL DEFAULT 26.0,
+    default_col_width  REAL    NOT NULL DEFAULT 108.0,
+    theme_json         TEXT    NOT NULL DEFAULT '{}',
+    sort_rules_json    TEXT    NOT NULL DEFAULT '[]',
+    filter_rules_json  TEXT    NOT NULL DEFAULT '[]'
+);
+)SQL";
+
+constexpr std::string_view kSharedDdlRows = R"SQL(
 CREATE TABLE table_rows (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id         INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
@@ -191,6 +219,27 @@ CREATE TABLE cells (
 ) WITHOUT ROWID;
 )SQL";
 
+// Since version 3: the cells of the header row (row 0), one per column —
+// what the column is called, with its style and format. Kept apart from the
+// data in cells; a column formula never reads or writes them as data rows.
+constexpr std::string_view kV3HeaderCells = R"SQL(
+-- 标题行（第 0 行）的单元格：每列一格，与数据分表存放；值列与 cells 的字面值相同
+CREATE TABLE header_cells (
+    table_id     INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
+    col_id       INTEGER NOT NULL REFERENCES table_cols(id)    ON DELETE CASCADE,
+    value_type   INTEGER NOT NULL DEFAULT 0,   -- 同 cells.value_type，恒为字面值
+    num_value    REAL,
+    raw_text     TEXT,
+    error_code   INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    style_id     INTEGER REFERENCES cell_styles(id)  ON DELETE SET NULL,
+    format_id    INTEGER REFERENCES cell_formats(id) ON DELETE SET NULL,
+    control_json TEXT,
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (table_id, col_id)
+) WITHOUT ROWID;
+)SQL";
+
 constexpr std::string_view kSharedDdlTail = R"SQL(
 CREATE TABLE merged_ranges (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -266,8 +315,10 @@ CREATE TABLE media_assets (
 ) WITHOUT ROWID;
 )SQL";
 
-const std::string kV1Ddl = std::string(kSharedDdlHead) + std::string(kV1ColumnsAndCells) + std::string(kSharedDdlTail);
-const std::string kV2Ddl = std::string(kSharedDdlHead) + std::string(kV2ColumnsAndCells) + std::string(kSharedDdlTail);
+const std::string kV1Ddl = std::string(kSharedDdlHead) + std::string(kV2TableRecord) + std::string(kSharedDdlRows)
+    + std::string(kV1ColumnsAndCells) + std::string(kSharedDdlTail);
+const std::string kV3Ddl = std::string(kSharedDdlHead) + std::string(kV3TableRecord) + std::string(kSharedDdlRows)
+    + std::string(kV2ColumnsAndCells) + std::string(kV3HeaderCells) + std::string(kSharedDdlTail);
 
 // External SQL interop view (doc 03 section 6). Version 2 names the column
 // the formula of a cell belongs to instead of the formula of the cell.
@@ -307,9 +358,34 @@ JOIN table_rows r      ON r.id        = ce.row_id
 JOIN table_cols c      ON c.id        = ce.col_id;
 )SQL";
 
-// Meta key the v1 -> v2 migration writes when it turned single-cell formulas
-// into values, so that the application can tell the user once.
+// Version 3 also shows the title of a data row's column; the header cells
+// themselves are not in cells.
+constexpr std::string_view kV3CellsReadableView = R"SQL(
+CREATE VIEW v_cells_readable AS
+SELECT
+    s.name                              AS sheet_name,
+    co.name                             AS table_name,
+    r.order_key                         AS row_order,
+    c.order_key                         AS col_order,
+    hc.raw_text                         AS col_title,
+    ce.value_type,
+    COALESCE(ce.cached_text, ce.raw_text, CAST(ce.cached_num AS TEXT), CAST(ce.num_value AS TEXT)) AS display_value,
+    c.formula_source                    AS col_formula_source
+FROM cells ce
+JOIN tables t          ON t.object_id = ce.table_id
+JOIN canvas_objects co ON co.id       = t.object_id
+JOIN sheets s          ON s.id        = co.sheet_id
+JOIN table_rows r      ON r.id        = ce.row_id
+JOIN table_cols c      ON c.id        = ce.col_id
+LEFT JOIN header_cells hc ON hc.table_id = ce.table_id AND hc.col_id = ce.col_id;
+)SQL";
+
+// Meta keys a migration writes for the application to report once: v1 -> v2
+// when it turned single-cell formulas into values; v2 -> v3 always, as a
+// small JSON object with the numbers of tables that received a header row and
+// of header rows that became data rows.
 constexpr std::string_view kConvertedFormulasMeta = "migrated_cell_formulas";
+constexpr std::string_view kMigratedHeaderMeta = "migrated_table_header";
 
 void appendLog(std::string* log, const std::string& line)
 {
@@ -469,11 +545,248 @@ core::Status migrateV1ToV2(SqliteConnection& db)
     return core::Status::success();
 }
 
+// ---- statement helpers of the v2 -> v3 step --------------------------------------------
+
+// Prepares *sql* once, applies *bind* once and steps once.
+template <typename Bind>
+core::Status runBound(SqliteConnection& db, const char* sql, Bind&& bind)
+{
+    std::string error;
+    Statement stmt = db.prepare(sql, &error);
+    if (!stmt.isValid()) {
+        return core::Status::failure(sql, error);
+    }
+    bind(stmt);
+    if (!stmt.step(&error) && !error.empty()) {
+        return core::Status::failure(sql, error);
+    }
+    return core::Status::success();
+}
+
+// Streams every row of *sql* — with ?1 bound to *argument* — into *rowFn*.
+template <typename RowFn>
+core::Status queryBound(const SqliteConnection& db, const char* sql, std::int64_t argument, RowFn&& rowFn)
+{
+    std::string error;
+    Statement stmt = db.prepare(sql, &error);
+    if (!stmt.isValid()) {
+        return core::Status::failure(sql, error);
+    }
+    stmt.bind(1, argument);
+    while (stmt.step(&error)) {
+        rowFn(stmt);
+    }
+    if (!error.empty()) {
+        return core::Status::failure(sql, error);
+    }
+    return core::Status::success();
+}
+
+// The largest id the document hands out, over every table that has one: the
+// next one is free for the migration to use.
+core::Status nextDocumentId(const SqliteConnection& db, std::int64_t& id)
+{
+    return readPragma(db,
+        "SELECT COALESCE(MAX(m), 0) FROM ("
+        " SELECT MAX(id) AS m FROM table_rows UNION ALL SELECT MAX(id) FROM table_cols"
+        " UNION ALL SELECT MAX(id) FROM canvas_objects UNION ALL SELECT MAX(id) FROM sheets"
+        " UNION ALL SELECT MAX(id) FROM merged_ranges UNION ALL SELECT MAX(id) FROM conditional_rules"
+        " UNION ALL SELECT MAX(id) FROM custom_functions UNION ALL SELECT MAX(id) FROM sql_queries)",
+        id);
+}
+
+core::Status noteMigration(SqliteConnection& db, std::string_view key, const std::string& value)
+{
+    static constexpr const char* kNote = "INSERT INTO document_meta(key, value) VALUES(?1, ?2)";
+    std::string error;
+    Statement stmt = db.prepare(kNote, &error);
+    if (!stmt.isValid()) {
+        return core::Status::failure(kNote, error);
+    }
+    stmt.bind(1, std::string(key));
+    stmt.bind(2, value);
+    if (!stmt.step(&error) && !error.empty()) {
+        return core::Status::failure(kNote, error);
+    }
+    return core::Status::success();
+}
+
+// v2 -> v3: one fixed header row per table, row 0, with no header columns
+// (doc 03 section 4). The last header row — the one whose text names the
+// columns — becomes that row and moves to the top: its cells move from cells
+// to header_cells. Header rows above it have no place any more and become data
+// rows, content and all, right under the header. A table without a header row
+// gets an empty one. What was done is noted in document_meta for the
+// application to report — always: every table of version 2 had header columns,
+// so every table looks different afterwards, and the rows are numbered anew.
+// The untouched original stays in the "<path>.bak" backup that prepare() made.
+core::Status migrateV2ToV3(SqliteConnection& db)
+{
+    if (const core::Status status = db.exec(std::string(kV3HeaderCells)); !status.ok) {
+        return status;
+    }
+
+    struct TableRecord {
+        std::int64_t id = 0;
+        std::int64_t headerRows = 0;
+    };
+    std::vector<TableRecord> tables;
+    {
+        static constexpr const char* kTables = "SELECT object_id, header_rows FROM tables ORDER BY object_id";
+        std::string error;
+        Statement stmt = db.prepare(kTables, &error);
+        if (!stmt.isValid()) {
+            return core::Status::failure(kTables, error);
+        }
+        while (stmt.step(&error)) {
+            tables.push_back(TableRecord{stmt.int64(0), stmt.int64(1)});
+        }
+        if (!error.empty()) {
+            return core::Status::failure(kTables, error);
+        }
+    }
+
+    std::int64_t nextId = 0;
+    std::int64_t addedHeaders = 0;
+    std::int64_t convertedRows = 0;
+    using RowKey = std::pair<std::int64_t, std::int64_t>; // a row's id and order key
+    // The first rows of a table, in order: at most as many as version 2 let a
+    // header band have.
+    static constexpr const char* kRows =
+        "SELECT id, order_key FROM table_rows WHERE table_id = ?1 ORDER BY order_key, id LIMIT 5";
+    static constexpr const char* kMaxKey = "SELECT COALESCE(MAX(order_key), 0) FROM table_rows WHERE table_id = ?1";
+    static constexpr const char* kRekey = "UPDATE table_rows SET order_key = ?2 WHERE id = ?1";
+    static constexpr const char* kInsertHeaderRow =
+        "INSERT INTO table_rows(id, table_id, order_key, height, hidden, filtered_out, default_style_id)"
+        " SELECT ?1, t.object_id, ?2, t.default_row_height, 0, 0, NULL FROM tables t WHERE t.object_id = ?3";
+    static constexpr const char* kMoveHeaderCells =
+        // A header cell is a literal; should one carry a cached result, the
+        // result is what it shows.
+        "INSERT INTO header_cells(table_id, col_id, value_type, num_value, raw_text, error_code, error_message,"
+        " style_id, format_id, control_json, updated_at)"
+        " SELECT table_id, col_id,"
+        " CASE value_type WHEN 6 THEN cached_type ELSE value_type END,"
+        " CASE value_type WHEN 6 THEN cached_num ELSE num_value END,"
+        " CASE WHEN value_type = 6 AND cached_type IN (2, 8) THEN cached_text ELSE raw_text END,"
+        " error_code, error_message, style_id, format_id, control_json, updated_at"
+        " FROM cells WHERE table_id = ?1 AND row_id = ?2";
+    static constexpr const char* kDeleteHeaderCells = "DELETE FROM cells WHERE table_id = ?1 AND row_id = ?2";
+    // A merge that reaches into the header row from below or above has no
+    // place: the header row is one row now and merges with nothing outside
+    // it. A merge inside the header row — a title over several columns —
+    // stays what it was.
+    static constexpr const char* kDeleteHeaderMerges =
+        "DELETE FROM merged_ranges WHERE table_id = ?1 AND start_row_id != end_row_id"
+        " AND (start_row_id = ?2 OR end_row_id = ?2)";
+
+    // An empty header row on top of *rows*, the table's first rows in order.
+    // Above the first row the gap buffer continues downwards.
+    const auto addEmptyHeader = [&](std::int64_t tableId, const std::vector<RowKey>& rows) -> core::Status {
+        if (nextId == 0) {
+            if (const core::Status status = nextDocumentId(db, nextId); !status.ok) {
+                return status;
+            }
+        }
+        const std::int64_t key = rows.empty() ? 0 : rows.front().second - core::Table::kOrderKeyStep;
+        if (const core::Status status = runBound(db, kInsertHeaderRow, [&](Statement& stmt) {
+                stmt.bind(1, ++nextId);
+                stmt.bind(2, key);
+                stmt.bind(3, tableId);
+            }); !status.ok) {
+            return status;
+        }
+        ++addedHeaders;
+        return core::Status::success();
+    };
+    const auto rekey = [&](std::int64_t rowId, std::int64_t key) {
+        return runBound(db, kRekey, [&](Statement& stmt) {
+            stmt.bind(1, rowId);
+            stmt.bind(2, key);
+        });
+    };
+
+    for (const TableRecord& table : tables) {
+        std::vector<RowKey> rows;
+        if (const core::Status status = queryBound(db, kRows, table.id, [&rows](const Statement& stmt) {
+                rows.emplace_back(stmt.int64(0), stmt.int64(1));
+            }); !status.ok) {
+            return status;
+        }
+
+        std::size_t headerRows = static_cast<std::size_t>(table.headerRows);
+        if (headerRows > rows.size()) {
+            headerRows = rows.size(); // as the model clamped it
+        }
+        if (headerRows == 0) {
+            // No header row — or none left in a table without rows.
+            if (const core::Status status = addEmptyHeader(table.id, rows); !status.ok) {
+                return status;
+            }
+            continue;
+        }
+
+        const RowKey header = rows[headerRows - 1];
+        const auto bindTableAndRow = [&](Statement& stmt) {
+            stmt.bind(1, table.id);
+            stmt.bind(2, header.first);
+        };
+        if (const core::Status status = runBound(db, kMoveHeaderCells, bindTableAndRow); !status.ok) {
+            return status;
+        }
+        if (const core::Status status = runBound(db, kDeleteHeaderCells, bindTableAndRow); !status.ok) {
+            return status;
+        }
+        if (const core::Status status = runBound(db, kDeleteHeaderMerges, bindTableAndRow); !status.ok) {
+            return status;
+        }
+
+        if (headerRows > 1) {
+            // The rows above the header were before it; now they follow it.
+            // The header takes the first key and the others move down one
+            // place: the keys change owners, none is made or lost. The
+            // header steps out of the way first — beyond every key of the
+            // table — since the key it takes is still in use.
+            std::int64_t maxKey = 0;
+            if (const core::Status status = queryBound(db, kMaxKey, table.id, [&maxKey](const Statement& stmt) {
+                    maxKey = stmt.int64(0);
+                }); !status.ok) {
+                return status;
+            }
+            if (const core::Status status = rekey(header.first, maxKey + core::Table::kOrderKeyStep); !status.ok) {
+                return status;
+            }
+            for (std::size_t i = headerRows - 1; i-- > 0;) {
+                if (const core::Status status = rekey(rows[i].first, rows[i + 1].second); !status.ok) {
+                    return status;
+                }
+            }
+            if (const core::Status status = rekey(header.first, rows.front().second); !status.ok) {
+                return status;
+            }
+        }
+        convertedRows += static_cast<std::int64_t>(headerRows - 1);
+    }
+
+    if (const core::Status status = db.exec(
+            "DROP VIEW IF EXISTS v_cells_readable;"
+            "ALTER TABLE tables DROP COLUMN header_rows;"
+            "ALTER TABLE tables DROP COLUMN header_cols;"
+            "ALTER TABLE tables DROP COLUMN freeze_header_cols;"); !status.ok) {
+        return status;
+    }
+    if (const core::Status status = db.exec(std::string(kV3CellsReadableView)); !status.ok) {
+        return status;
+    }
+    return noteMigration(db, kMigratedHeaderMeta,
+        "{\"addedHeaders\":" + std::to_string(addedHeaders) + ",\"convertedRows\":" + std::to_string(convertedRows) + "}");
+}
+
 const std::vector<SchemaMigrator::MigrationStep>& defaultSteps()
 {
     static const std::vector<SchemaMigrator::MigrationStep> kSteps = {
         {0, 1, "migrate_v0_to_v1", &migrateV0ToV1},
         {1, 2, "migrate_v1_to_v2", &migrateV1ToV2},
+        {2, 3, "migrate_v2_to_v3", &migrateV2ToV3},
     };
     return kSteps;
 }
@@ -509,10 +822,10 @@ core::Status SchemaMigrator::initialize(SqliteConnection& db)
     if (const core::Status status = db.exec("PRAGMA encoding = 'UTF-8'"); !status.ok) {
         return status;
     }
-    if (const core::Status status = db.exec(kV2Ddl); !status.ok) {
+    if (const core::Status status = db.exec(kV3Ddl); !status.ok) {
         return status;
     }
-    if (const core::Status status = db.exec(std::string(kV2CellsReadableView)); !status.ok) {
+    if (const core::Status status = db.exec(std::string(kV3CellsReadableView)); !status.ok) {
         return status;
     }
     if (const core::Status status = db.exec("PRAGMA application_id = 0x4F534854"); !status.ok) {

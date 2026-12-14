@@ -93,10 +93,11 @@ std::optional<std::int64_t> parseDigits(std::string_view digits)
 }
 
 // A cell name as the grammar spells it (doc 04 section 2.4): capital letters
-// and a positive row number, "B2" or "AA10". Lower case never names a cell.
+// and a row number, "B2" or "AA10". Row 0 is the header row, the data rows
+// are counted from 1. Lower case never names a cell.
 struct CellName {
     int col = -1;
-    std::int64_t row = -1; // 1-based
+    std::int64_t row = -1;
 };
 
 std::optional<CellName> parseCellName(std::string_view text)
@@ -111,7 +112,7 @@ std::optional<CellName> parseCellName(std::string_view text)
     }
     const auto row = parseDigits(text.substr(i));
     const auto col = core::columnIndex(letters);
-    if (!row || !col || *row < 1) {
+    if (!row || !col) {
         return std::nullopt;
     }
     return CellName{*col, *row};
@@ -132,7 +133,7 @@ std::optional<int> parseColumnLetters(std::string_view text)
 }
 
 // The title of a column: what a formula may name it by. Tables show the text
-// of their last header row, query tables their result column name.
+// of their header row, query tables their result column name.
 std::string columnTitleOf(const core::Grid& grid, int colPos)
 {
     if (const auto* table = dynamic_cast<const core::Table*>(&grid)) {
@@ -662,15 +663,16 @@ private:
 
     core::EntityId rowIdAt(const core::Grid* grid, std::int64_t row) const
     {
-        if (grid == nullptr || row < 1) {
+        // A row's number is its position: 0 the header row, 1.. the data rows.
+        if (grid == nullptr || row < 0) {
             return core::kInvalidId;
         }
         // A query table numbers its rows by position, also the ones its
         // query has not produced yet.
         if (grid->isQueryTable()) {
-            return static_cast<core::EntityId>(row);
+            return static_cast<core::EntityId>(row + 1);
         }
-        return grid->rowIdAt(static_cast<int>(row - 1));
+        return grid->rowIdAt(static_cast<int>(row));
     }
 
     core::EntityId colIdAt(const core::Grid* grid, int col) const
@@ -1380,12 +1382,12 @@ std::string renderReference(const core::DocumentModel& document, const RefSlot& 
     }
     case RefSlot::Kind::CellAbs: {
         const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);
-        return prefix + core::columnLabel(bounds->col1) + std::to_string(bounds->row1 + 1);
+        return prefix + core::columnLabel(bounds->col1) + std::to_string(bounds->row1);
     }
     case RefSlot::Kind::RangeAbs: {
         const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);
-        return prefix + core::columnLabel(bounds->col1) + std::to_string(bounds->row1 + 1) + ":"
-            + core::columnLabel(bounds->col2) + std::to_string(bounds->row2 + 1);
+        return prefix + core::columnLabel(bounds->col1) + std::to_string(bounds->row1) + ":"
+            + core::columnLabel(bounds->col2) + std::to_string(bounds->row2);
     }
     case RefSlot::Kind::ColRange: {
         const std::string prefix = tablePrefix(document, grid, where, ref.explicitTable);

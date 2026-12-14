@@ -54,17 +54,14 @@ constexpr const char* kObjectUpsert =
     " visible=excluded.visible, payload_json=excluded.payload_json";
 
 constexpr const char* kTableUpsert =
-    "INSERT INTO tables(object_id, header_rows, header_cols, footer_rows, freeze_header_rows,"
-    " freeze_header_cols, show_title, alternating_rows, default_row_height, default_col_width,"
-    " theme_json, sort_rules_json, filter_rules_json)"
-    " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
-    " ON CONFLICT(object_id) DO UPDATE SET header_rows=excluded.header_rows,"
-    " header_cols=excluded.header_cols, footer_rows=excluded.footer_rows,"
-    " freeze_header_rows=excluded.freeze_header_rows, freeze_header_cols=excluded.freeze_header_cols,"
-    " show_title=excluded.show_title, alternating_rows=excluded.alternating_rows,"
-    " default_row_height=excluded.default_row_height, default_col_width=excluded.default_col_width,"
-    " theme_json=excluded.theme_json, sort_rules_json=excluded.sort_rules_json,"
-    " filter_rules_json=excluded.filter_rules_json";
+    "INSERT INTO tables(object_id, footer_rows, freeze_header_rows, show_title, alternating_rows,"
+    " default_row_height, default_col_width, theme_json, sort_rules_json, filter_rules_json)"
+    " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+    " ON CONFLICT(object_id) DO UPDATE SET footer_rows=excluded.footer_rows,"
+    " freeze_header_rows=excluded.freeze_header_rows, show_title=excluded.show_title,"
+    " alternating_rows=excluded.alternating_rows, default_row_height=excluded.default_row_height,"
+    " default_col_width=excluded.default_col_width, theme_json=excluded.theme_json,"
+    " sort_rules_json=excluded.sort_rules_json, filter_rules_json=excluded.filter_rules_json";
 
 constexpr const char* kRowUpsert =
     "INSERT INTO table_rows(id, table_id, order_key, height, hidden, filtered_out, default_style_id)"
@@ -94,6 +91,18 @@ constexpr const char* kCellUpsert =
 
 constexpr const char* kCellDelete =
     "DELETE FROM cells WHERE table_id = ?1 AND row_id = ?2 AND col_id = ?3";
+
+// The header row's cells (row 0), one per column, live in their own table.
+constexpr const char* kHeaderCellUpsert =
+    "INSERT INTO header_cells(table_id, col_id, value_type, num_value, raw_text, error_code, error_message,"
+    " style_id, format_id, control_json, updated_at)"
+    " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+    " ON CONFLICT(table_id, col_id) DO UPDATE SET value_type=excluded.value_type, num_value=excluded.num_value,"
+    " raw_text=excluded.raw_text, error_code=excluded.error_code, error_message=excluded.error_message,"
+    " style_id=excluded.style_id, format_id=excluded.format_id, control_json=excluded.control_json,"
+    " updated_at=excluded.updated_at";
+
+constexpr const char* kHeaderCellDelete = "DELETE FROM header_cells WHERE table_id = ?1 AND col_id = ?2";
 
 constexpr const char* kRowDelete = "DELETE FROM table_rows WHERE id = ?1";
 constexpr const char* kColDelete = "DELETE FROM table_cols WHERE id = ?1";
@@ -433,6 +442,41 @@ void fillCell(const Statement& stmt, core::Cell& cell)
     cell.controlJson = stmt.text(cControlJson);
 }
 
+// A header cell is always a literal: value, style, format and control.
+void bindHeaderCell(Statement& stmt, EntityId tableId, EntityId colId, const core::Cell& cell, std::int64_t now)
+{
+    stmt.bind(1, static_cast<std::int64_t>(tableId));
+    stmt.bind(2, static_cast<std::int64_t>(colId));
+    bindValue(stmt, 3, 4, 5, 6, 7, cell.value);
+    bindPoolId(stmt, 8, cell.styleId);
+    bindPoolId(stmt, 9, cell.formatId);
+    bindText(stmt, 10, cell.controlJson);
+    stmt.bind(11, now);
+}
+
+// Column layout of the header_cells SELECT used by the loader.
+enum HeaderCellColumn {
+    hTableId = 0,
+    hColId = 1,
+    hValueType = 2,
+    hNumValue = 3,
+    hRawText = 4,
+    hErrorCode = 5,
+    hErrorMessage = 6,
+    hStyleId = 7,
+    hFormatId = 8,
+    hControlJson = 9,
+};
+
+void fillHeaderCell(const Statement& stmt, core::Cell& cell)
+{
+    cell.value = readValue(static_cast<int>(stmt.int64(hValueType)), stmt.real(hNumValue), stmt.text(hRawText),
+        static_cast<int>(stmt.int64(hErrorCode)), stmt.text(hErrorMessage));
+    cell.styleId = stmt.isNull(hStyleId) ? 0 : static_cast<std::int32_t>(stmt.int64(hStyleId));
+    cell.formatId = stmt.isNull(hFormatId) ? 0 : static_cast<std::int32_t>(stmt.int64(hFormatId));
+    cell.controlJson = stmt.text(hControlJson);
+}
+
 // ---- conditional rules and merged ranges ------------------------------------------------------
 
 // Row form of one conditional rule between Table::conditionalRulesJson and
@@ -566,18 +610,15 @@ void bindObjectRecord(Statement& stmt, const core::CanvasObject& object)
 void bindTableRowRecord(Statement& stmt, const core::Table& table)
 {
     stmt.bind(1, static_cast<std::int64_t>(table.id()));
-    stmt.bind(2, table.options.headerRows);
-    stmt.bind(3, table.options.headerCols);
-    stmt.bind(4, table.options.footerRows);
-    bindBool(stmt, 5, table.options.freezeHeaderRows);
-    bindBool(stmt, 6, table.options.freezeHeaderCols);
-    bindBool(stmt, 7, table.options.showTitle);
-    bindBool(stmt, 8, table.options.alternatingRows);
-    stmt.bind(9, table.options.defaultRowHeight);
-    stmt.bind(10, table.options.defaultColWidth);
-    stmt.bind(11, core::tableThemeToJson(table.options.theme).dump());
-    stmt.bind(12, table.sortRulesJson);
-    stmt.bind(13, table.filterRulesJson);
+    stmt.bind(2, table.options.footerRows);
+    bindBool(stmt, 3, table.options.freezeHeaderRows);
+    bindBool(stmt, 4, table.options.showTitle);
+    bindBool(stmt, 5, table.options.alternatingRows);
+    stmt.bind(6, table.options.defaultRowHeight);
+    stmt.bind(7, table.options.defaultColWidth);
+    stmt.bind(8, core::tableThemeToJson(table.options.theme).dump());
+    stmt.bind(9, table.sortRulesJson);
+    stmt.bind(10, table.filterRulesJson);
 }
 
 void bindRowRecord(Statement& stmt, EntityId tableId, const core::Table::Row& row)
@@ -765,8 +806,32 @@ core::Status writeMeta(SqliteConnection& db, const core::DocumentModel& model)
     return core::Status::success();
 }
 
+// Stores one header cell as the model holds it: upserted while it carries
+// something, deleted once it is blank (the store stays sparse).
+core::Status putHeaderCell(SqliteConnection& db, const core::Table& table, EntityId colId, const core::Cell& cell,
+    std::int64_t now)
+{
+    if (cell.isBlank()) {
+        return runOnce(db, kHeaderCellDelete, [tableId = table.id(), colId](Statement& stmt) {
+            stmt.bind(1, static_cast<std::int64_t>(tableId));
+            stmt.bind(2, static_cast<std::int64_t>(colId));
+        });
+    }
+    return runOnce(db, kHeaderCellUpsert, [&](Statement& stmt) { bindHeaderCell(stmt, table.id(), colId, cell, now); });
+}
+
+core::Status writeHeaderCells(SqliteConnection& db, const core::Table& table, std::int64_t now)
+{
+    for (const core::Table::Column& column : table.cols) {
+        if (const core::Status status = putHeaderCell(db, table, column.id, column.header, now); !status.ok) {
+            return status;
+        }
+    }
+    return core::Status::success();
+}
+
 // Writes the complete structure and cells of one table (rows, columns, cells,
-// merged ranges). Used by saveAll and for freshly added tables.
+// header cells, merged ranges). Used by saveAll and for freshly added tables.
 core::Status writeTableContent(SqliteConnection& db, const core::Table& table, std::int64_t now)
 {
     {
@@ -815,6 +880,9 @@ core::Status writeTableContent(SqliteConnection& db, const core::Table& table, s
                 stmt.reset();
             }
         }
+    }
+    if (const core::Status status = writeHeaderCells(db, table, now); !status.ok) {
+        return status;
     }
     return rewriteMergedRanges(db, table);
 }
@@ -904,6 +972,7 @@ core::Status deleteAll(SqliteConnection& db)
 {
     return db.exec(
         "DELETE FROM cells;"
+        "DELETE FROM header_cells;"
         "DELETE FROM merged_ranges;"
         "DELETE FROM conditional_rules;"
         "DELETE FROM table_rows;"
@@ -1242,11 +1311,16 @@ core::Status applyPlan(SqliteConnection& db, const core::DocumentModel& model, c
                 if (pos < 0) {
                     continue;
                 }
-                bindColRecord(colStmt, tableId, table->cols[static_cast<std::size_t>(pos)]);
+                const core::Table::Column& column = table->cols[static_cast<std::size_t>(pos)];
+                bindColRecord(colStmt, tableId, column);
                 if (!colStmt.step(&error) && !error.empty()) {
                     return sqlFailure(kColUpsert, error);
                 }
                 colStmt.reset();
+                // A column new to the database brings its header cell along.
+                if (const core::Status status = putHeaderCell(db, *table, colId, column.header, now); !status.ok) {
+                    return status;
+                }
             }
         }
         if (!tablePlan.rowsToRemove.empty()) {
@@ -1300,6 +1374,17 @@ core::Status applyPlan(SqliteConnection& db, const core::DocumentModel& model, c
                     continue;
                 }
                 const core::Table* table = model.tableById(key.tableId);
+                if (table != nullptr && table->isHeaderRow(key.rowId)) {
+                    // Row 0 is the header: its cell belongs to the column and
+                    // is stored apart from the data.
+                    if (const core::Table::Column* column = table->column(key.colId); column != nullptr) {
+                        if (const core::Status status = putHeaderCell(db, *table, key.colId, column->header, now);
+                            !status.ok) {
+                            return status;
+                        }
+                    }
+                    continue;
+                }
                 const core::Cell* cell = table != nullptr ? table->cell(key.rowId, key.colId) : nullptr;
                 if (cell != nullptr && !cell->isBlank()) {
                     bindCell(upsertStmt, key.tableId, key.rowId, key.colId, *cell, now,
@@ -1425,28 +1510,24 @@ core::Status loadObjects(SqliteConnection& db, core::DocumentModel& model, LoadC
 core::Status loadTableOptions(SqliteConnection& db, LoadContext& context)
 {
     static constexpr const char* kSql =
-        "SELECT object_id, header_rows, header_cols, footer_rows, freeze_header_rows,"
-        " freeze_header_cols, show_title, alternating_rows, default_row_height, default_col_width,"
-        " theme_json, sort_rules_json, filter_rules_json FROM tables";
+        "SELECT object_id, footer_rows, freeze_header_rows, show_title, alternating_rows, default_row_height,"
+        " default_col_width, theme_json, sort_rules_json, filter_rules_json FROM tables";
     return queryRows(db, kSql, [&](const Statement& stmt) {
         const auto it = context.tables.find(static_cast<EntityId>(stmt.int64(0)));
         if (it == context.tables.end()) {
             return;
         }
         core::Table& table = *it->second;
-        table.options.headerRows = static_cast<int>(stmt.int64(1));
-        table.options.headerCols = static_cast<int>(stmt.int64(2));
-        table.options.footerRows = static_cast<int>(stmt.int64(3));
-        table.options.freezeHeaderRows = stmt.int64(4) != 0;
-        table.options.freezeHeaderCols = stmt.int64(5) != 0;
-        table.options.showTitle = stmt.int64(6) != 0;
-        table.options.alternatingRows = stmt.int64(7) != 0;
-        table.options.defaultRowHeight = stmt.real(8);
-        table.options.defaultColWidth = stmt.real(9);
-        const auto theme = core::Json::parse(stmt.text(10));
+        table.options.footerRows = static_cast<int>(stmt.int64(1));
+        table.options.freezeHeaderRows = stmt.int64(2) != 0;
+        table.options.showTitle = stmt.int64(3) != 0;
+        table.options.alternatingRows = stmt.int64(4) != 0;
+        table.options.defaultRowHeight = stmt.real(5);
+        table.options.defaultColWidth = stmt.real(6);
+        const auto theme = core::Json::parse(stmt.text(7));
         table.options.theme = core::tableThemeFromJson(theme.value_or(core::Json::object()));
-        table.sortRulesJson = stmt.text(11);
-        table.filterRulesJson = stmt.text(12);
+        table.sortRulesJson = stmt.text(8);
+        table.filterRulesJson = stmt.text(9);
     });
 }
 
@@ -1526,6 +1607,27 @@ core::Status loadCells(SqliteConnection& db, core::DocumentModel& model, LoadCon
         fillCell(stmt, cell);
         if (cell.isBlank()) {
             rowIt->second->cells.erase(colId); // keep the in-memory store sparse
+        }
+    });
+}
+
+// The header row's cells, one per column, into the columns that own them.
+core::Status loadHeaderCells(SqliteConnection& db, core::DocumentModel& model, LoadContext& context)
+{
+    static constexpr const char* kSql =
+        "SELECT table_id, col_id, value_type, num_value, raw_text, error_code, error_message,"
+        " style_id, format_id, control_json FROM header_cells";
+    return queryRows(db, kSql, [&](const Statement& stmt) {
+        const EntityId colId = static_cast<EntityId>(stmt.int64(hColId));
+        const auto colIt = context.cols.find(colId);
+        if (colIt == context.cols.end()) {
+            return;
+        }
+        model.reserveId(colId);
+        core::Cell& cell = colIt->second->header;
+        fillHeaderCell(stmt, cell);
+        if (cell.isBlank()) {
+            cell = core::Cell{}; // keep the in-memory store sparse
         }
     });
 }
@@ -1702,6 +1804,9 @@ core::Status loadAll(SqliteConnection& db, core::DocumentModel& model, LoadConte
     }
     indexTableAxes(context);
     if (const core::Status status = loadCells(db, model, context); !status.ok) {
+        return status;
+    }
+    if (const core::Status status = loadHeaderCells(db, model, context); !status.ok) {
         return status;
     }
     if (const core::Status status = loadMergedRanges(db, model, context); !status.ok) {
@@ -1899,6 +2004,7 @@ core::Status SqliteDocumentRepository::collectPoolGarbage(const core::DocumentMo
     std::unordered_set<std::int64_t> usedFormats;
     static constexpr const char* kStyleRefs =
         "SELECT style_id FROM cells WHERE style_id IS NOT NULL"
+        " UNION ALL SELECT style_id FROM header_cells WHERE style_id IS NOT NULL"
         " UNION ALL SELECT default_style_id FROM table_rows WHERE default_style_id IS NOT NULL"
         " UNION ALL SELECT default_style_id FROM table_cols WHERE default_style_id IS NOT NULL"
         " UNION ALL SELECT style_id FROM conditional_rules";
@@ -1907,7 +2013,8 @@ core::Status SqliteDocumentRepository::collectPoolGarbage(const core::DocumentMo
         return status;
     }
     static constexpr const char* kFormatRefs =
-        "SELECT format_id FROM cells WHERE format_id IS NOT NULL";
+        "SELECT format_id FROM cells WHERE format_id IS NOT NULL"
+        " UNION ALL SELECT format_id FROM header_cells WHERE format_id IS NOT NULL";
     if (const core::Status status = queryRows(db_, kFormatRefs,
         [&](const Statement& stmt) { usedFormats.insert(stmt.int64(0)); }); !status.ok) {
         return status;
@@ -1934,6 +2041,12 @@ core::Status SqliteDocumentRepository::collectPoolGarbage(const core::DocumentMo
                 for (const core::Table::Column& column : table->cols) {
                     if (column.styleId > 0) {
                         usedStyles.insert(column.styleId);
+                    }
+                    if (column.header.styleId > 0) {
+                        usedStyles.insert(column.header.styleId);
+                    }
+                    if (column.header.formatId > 0) {
+                        usedFormats.insert(column.header.formatId);
                     }
                 }
                 for (const ConditionalRuleRow& rule : parseConditionalRules(table->conditionalRulesJson)) {

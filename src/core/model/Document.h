@@ -172,9 +172,13 @@ public:
 
     // Schema version this build reads and writes (PRAGMA user_version).
     // Version 1 kept formulas on cells (cells.formula_source); version 2 moved
-    // them to the columns (table_cols.formula_source, doc 03 section 4).
-    static constexpr int kSchemaVersion = 2;
+    // them to the columns (table_cols.formula_source, doc 03 section 4);
+    // version 3 gave every table exactly one header row, row 0, whose cells
+    // live in header_cells apart from the data, and dropped the header
+    // columns.
+    static constexpr int kSchemaVersion = 3;
     static constexpr int kCellFormulaSchemaVersion = 1;
+    static constexpr int kHeaderColumnSchemaVersion = 2;
 
     // ---- identity -------------------------------------------------------------------
     // Fresh id, never handed out before in this document.

@@ -238,74 +238,105 @@ TEST_CASE("Merged cells span their block in cellRect", "[ui][tableitem]")
     CHECK(item.rangeRect(CellRange{0, 0, 5, 3}) == item.cellAreaRect());
 }
 
-TEST_CASE("Active tables show their chrome in cardRect and boundingRect", "[ui][tableitem]")
+TEST_CASE("The frame reserves the band of the tabs, and an active table its handles", "[ui][tableitem]")
 {
     Fixture f(6, 4);
     TableGraphicsItem item(f.model, f.table());
     item.syncGeometry();
     const double cw = item.contentWidth();
     const double ch = item.contentHeight();
-    const double padding = item.chrome().padding;
+    const auto& chrome = item.chrome();
+    const double gap = chrome.gap;
+    const double title = chrome.titleHeight;
+    const double axisHeight = chrome.axisHeight;
+    const double axisWidth = chrome.axisWidth;
+    const double top = -(title + gap + axisHeight);
+    const double left = -(gap + axisWidth);
 
-    // Inactive: the cell area, the card margin and the row of the name, which
-    // every table shows (the strips stay hidden until the table is active).
-    const double title = item.chrome().titleHeight;
-    CHECK(item.cardRect() == QRectF(-padding, -(title + padding), cw + 2.0 * padding, title + ch + 2.0 * padding));
-    CHECK(item.titleTextRect() == QRectF(0.0, -(title + padding), cw, title));
-    CHECK(item.titleRect().isEmpty()); // no handle row, nothing to drag the table by
-    CHECK(item.columnAxisRect().isEmpty());
+    // Idle: the cell area, a gap all round, the band the tabs take while they
+    // show — kept free while they are hidden, so that nothing moves when they
+    // come — and the row of the name, which every table shows.
+    const QRectF idleFrame(left, top, cw + gap - left, ch + gap - top);
+    CHECK(idleFrame == QRectF(-49.0, -59.0, cw + 54.0, ch + 64.0));
+    CHECK(item.frameRect() == idleFrame);
+    CHECK(item.boundingRect() == idleFrame);
+    CHECK(item.titleTextRect() == QRectF(0.0, top, cw, title));
+    CHECK(item.titleRect().isEmpty()); // no handle row: nothing to drag the table by
+    CHECK(item.columnAxisRect().isEmpty()); // the tabs are hidden
     CHECK(item.rowAxisRect().isEmpty());
+    CHECK(item.columnStripRect(0).isEmpty());
+    CHECK(item.rowStripRect(0).isEmpty());
+    CHECK(item.formulaBadgeRect(0).isEmpty());
     CHECK(item.moveHandleRect().isEmpty());
     CHECK(item.addColumnHandleRect().isEmpty());
     CHECK(item.addRowHandleRect().isEmpty());
     CHECK(item.addCornerHandleRect().isEmpty());
-    const QRectF inactiveBounds = item.boundingRect();
+    const QRectF idleBounds = item.boundingRect();
+
+    // The tabs are detached from the table by the gap, inside the band.
+    item.setHovered(true);
+    CHECK(item.columnAxisRect() == QRectF(left, -(gap + axisHeight), cw - left, axisHeight));
+    CHECK(item.rowAxisRect() == QRectF(left, 0.0, axisWidth, ch));
+    CHECK(item.columnStripRect(1) == QRectF(109.0, -(gap + axisHeight), 106.0, axisHeight));
+    CHECK(item.rowStripRect(1) == QRectF(left, 27.0, axisWidth, 24.0));
+    for (int c = 0; c < 4; ++c) {
+        CHECK(item.columnStripRect(c).bottom() < 0.0);
+    }
+    for (int r = 0; r < 6; ++r) {
+        CHECK(item.rowStripRect(r).right() < 0.0);
+    }
+    CHECK(item.columnStripRect(-1).isEmpty());
+    CHECK(item.columnStripRect(4).isEmpty());
+    CHECK(item.rowStripRect(6).isEmpty());
+    // Neither the table nor anything else of it moved.
+    CHECK(item.titleTextRect() == QRectF(0.0, top, cw, title));
+    CHECK(item.frameRect() == idleFrame);
+    CHECK(item.boundingRect() == idleBounds);
 
     item.setActive(true);
-    const double titleHeight = item.chrome().titleHeight;
-    const double axisHeight = item.chrome().axisHeight;
-    const double axisWidth = item.chrome().axisWidth;
-
-    CHECK(item.cardRect().left() == Approx(-axisWidth));
-    CHECK(item.cardRect().top() == Approx(-(titleHeight + axisHeight)));
-    CHECK(item.cardRect().right() == Approx(cw + padding));
-    CHECK(item.cardRect().bottom() == Approx(ch + padding));
-    CHECK(item.titleRect() == QRectF(-axisWidth, -(titleHeight + axisHeight), axisWidth + cw + padding, titleHeight));
-    CHECK(item.titleTextRect() == QRectF(0.0, -(titleHeight + axisHeight), cw, titleHeight));
-    CHECK(item.columnAxisRect().height() == Approx(axisHeight));
-    CHECK(item.rowAxisRect() == QRectF(-axisWidth, 0.0, axisWidth, ch));
-
-    // The move handle sits on the card's top-left corner; the add handles at
-    // the outer edges of the content.
-    CHECK(item.moveHandleRect().center() == item.cardRect().topLeft());
-    CHECK(item.addColumnHandleRect().left() == Approx(cw));
+    // The row of the name spans the frame, handle included.
+    CHECK(item.titleRect() == QRectF(left, top, item.frameRect().width(), title));
+    CHECK(item.frameRect().right() == Approx(cw + gap + chrome.columnHandleWidth));
+    CHECK(item.frameRect().bottom() == Approx(ch + gap + chrome.rowHandleHeight));
+    // The move handle sits at the left of the name, on the frame's left edge;
+    // the add handles are clear of the table, at the middle of its edges.
+    CHECK(item.moveHandleRect().left() == Approx(left));
+    CHECK(item.moveHandleRect().center().y() == Approx(top + title / 2.0));
+    CHECK(item.addColumnHandleRect().left() == Approx(cw + gap));
     CHECK(item.addColumnHandleRect().center().y() == Approx(ch / 2.0));
-    CHECK(item.addRowHandleRect().top() == Approx(ch));
+    CHECK(item.addRowHandleRect().top() == Approx(ch + gap));
     CHECK(item.addRowHandleRect().center().x() == Approx(cw / 2.0));
-    CHECK(item.addCornerHandleRect().center() == item.cardRect().bottomRight());
-
-    CHECK(item.boundingRect().contains(inactiveBounds)); // the chrome grows the bounds
-    CHECK(item.boundingRect().width() > inactiveBounds.width());
+    CHECK(item.addCornerHandleRect().center() == item.frameRect().bottomRight());
+    // The handles grow the bounds, and lie inside them.
+    CHECK(item.boundingRect().width() > idleBounds.width());
+    CHECK(item.boundingRect().height() > idleBounds.height());
     CHECK(item.boundingRect().contains(item.moveHandleRect().united(item.addCornerHandleRect())));
+    CHECK(item.boundingRect().contains(item.addColumnHandleRect()));
+    CHECK(item.boundingRect().contains(item.addRowHandleRect()));
+    CHECK(item.boundingRect().contains(item.titleRect()));
+    CHECK(item.boundingRect().contains(item.cellAreaRect()));
 
-    // A table without a title has no title row at all.
+    // A table without a title has no row for it: everything above the tabs
+    // closes, and the handle stays in reach.
     f.table().options.showTitle = false;
     item.syncGeometry();
     CHECK(item.titleRect().isEmpty());
-    CHECK(item.cardRect().top() == Approx(-axisHeight));
-    CHECK(item.moveHandleRect().center() == item.cardRect().topLeft());
+    CHECK(item.titleTextRect().isEmpty());
+    CHECK(item.frameRect().top() == Approx(-(gap + axisHeight)));
+    CHECK(item.titleTextRect().isEmpty());
+    CHECK(item.moveHandleRect().left() == Approx(left));
+    CHECK(item.moveHandleRect().top() >= item.frameRect().top());
     f.table().options.showTitle = true;
     item.syncGeometry();
-    CHECK(item.titleRect().height() == Approx(titleHeight));
+    CHECK(item.titleRect().height() == Approx(title));
 }
 
-// ---- hit testing ----------------------------------------------------------------
-
-TEST_CASE("Hit testing maps every zone of an active table", "[ui][tableitem]")
+TEST_CASE("Hit testing maps every zone of an active, hovered table", "[ui][tableitem]")
 {
     Fixture f(6, 4);
     TableGraphicsItem item(f.model, f.table());
     item.setActive(true);
+    item.setHovered(true);
     item.syncGeometry();
     const double cw = item.contentWidth();
     const double ch = item.contentHeight();
@@ -319,30 +350,31 @@ TEST_CASE("Hit testing maps every zone of an active table", "[ui][tableitem]")
     CHECK(hit.col == 0);
     CHECK(hit.control == TableGraphicsItem::Control::None);
 
-    hit = hitAt(150.0, -12.0); // the column letter strip
+    hit = hitAt(150.0, -17.0); // the tab of column B
     CHECK(hit.zone == TableGraphicsItem::Zone::ColumnAxis);
     CHECK(hit.col == 1);
-    hit = hitAt(-20.0, -12.0); // the corner box left of the letters
+    hit = hitAt(-20.0, -17.0); // the free corner of the column band, over the row tabs
     CHECK(hit.zone == TableGraphicsItem::Zone::ColumnAxis);
     CHECK(hit.col == -1);
-    hit = hitAt(-20.0, 40.0); // the row number strip
+    hit = hitAt(-20.0, 40.0); // the tab of row 1
     CHECK(hit.zone == TableGraphicsItem::Zone::RowAxis);
     CHECK(hit.row == 1);
 
-    hit = hitAt(111.0, -12.0); // near the boundary right of column A
+    hit = hitAt(111.0, -17.0); // near the boundary right of column A
     CHECK(hit.zone == TableGraphicsItem::Zone::ColumnDivider);
     CHECK(hit.col == 0);
-    hit = hitAt(150.0, -12.0); // far from any boundary
+    hit = hitAt(150.0, -17.0); // far from any boundary
     CHECK(hit.zone == TableGraphicsItem::Zone::ColumnAxis);
-    hit = hitAt(-20.0, 28.5); // near the boundary below row 1
+    hit = hitAt(-20.0, 28.5); // near the boundary below the header row
     CHECK(hit.zone == TableGraphicsItem::Zone::RowDivider);
     CHECK(hit.row == 0);
     hit = hitAt(-20.0, 13.0);
     CHECK(hit.zone == TableGraphicsItem::Zone::RowAxis);
+    CHECK(hit.row == 0);
 
-    hit = hitAt(60.0, -45.0); // the title band
+    hit = hitAt(60.0, -45.0); // the row of the name
     CHECK(hit.zone == TableGraphicsItem::Zone::Title);
-    hit = hitAt(item.cardRect().topLeft().x() - 8.0, item.cardRect().topLeft().y() - 8.0);
+    hit = hitAt(item.moveHandleRect().center().x(), item.moveHandleRect().center().y());
     CHECK(hit.zone == TableGraphicsItem::Zone::MoveHandle);
     hit = hitAt(cw + 5.0, ch / 2.0);
     CHECK(hit.zone == TableGraphicsItem::Zone::AddColumnHandle);
@@ -351,13 +383,72 @@ TEST_CASE("Hit testing maps every zone of an active table", "[ui][tableitem]")
     hit = hitAt(item.addCornerHandleRect().center().x(), item.addCornerHandleRect().center().y());
     CHECK(hit.zone == TableGraphicsItem::Zone::AddCornerHandle);
 
-    hit = hitAt(cw + 3.0, 10.0); // inside the card, outside every zone
-    CHECK(hit.zone == TableGraphicsItem::Zone::CardMargin);
-    hit = hitAt(cw + 200.0, 10.0); // outside the item entirely
+    // The gaps around the table belong to the table: dragging there moves it.
+    hit = hitAt(cw + 3.0, 10.0); // the gap right of the table, outside the handle
+    CHECK(hit.zone == TableGraphicsItem::Zone::Frame);
+    hit = hitAt(-3.0, -3.0);
+    CHECK(hit.zone == TableGraphicsItem::Zone::Frame);
+    hit = hitAt(-70.0, -70.0); // outside the item entirely
     CHECK(hit.zone == TableGraphicsItem::Zone::None);
 }
 
-TEST_CASE("Inactive tables report no chrome zones", "[ui][tableitem]")
+// The tabs follow the pointer, not the active state (doc 01 section 4.2):
+// they come with a hover and go with it, and are live all the while.
+TEST_CASE("The tabs come with the pointer, active table or not", "[ui][tableitem]")
+{
+    Fixture f(6, 4);
+    TableGraphicsItem item(f.model, f.table());
+    item.syncGeometry();
+    const QPointF columnTab(150.0, -17.0);
+    const QPointF rowTab(-20.0, 40.0);
+
+    // Idle: the band of the tabs is the table's, but holds no control.
+    CHECK_FALSE(item.showsTabs());
+    CHECK(item.isHovered() == false);
+    CHECK(item.columnStripRect(1).isEmpty());
+    CHECK(item.rowStripRect(1).isEmpty());
+    CHECK(item.hitTest(columnTab).zone == TableGraphicsItem::Zone::Frame);
+    CHECK(item.hitTest(rowTab).zone == TableGraphicsItem::Zone::Frame);
+
+    item.setHovered(true);
+    CHECK(item.isHovered());
+    CHECK(item.showsTabs());
+    auto hit = item.hitTest(columnTab);
+    CHECK(hit.zone == TableGraphicsItem::Zone::ColumnAxis);
+    CHECK(hit.col == 1);
+    hit = item.hitTest(rowTab);
+    CHECK(hit.zone == TableGraphicsItem::Zone::RowAxis);
+    CHECK(hit.row == 1);
+    hit = item.hitTest(QPointF(111.0, -17.0));
+    CHECK(hit.zone == TableGraphicsItem::Zone::ColumnDivider);
+    // What is not a control stays the table's: no handle row while inactive.
+    CHECK(item.hitTest(QPointF(60.0, -45.0)).zone == TableGraphicsItem::Zone::Frame);
+    // Where the add handle of an active table lies is past the idle frame.
+    const QRectF handleSpot = item.addColumnHandleRect();
+    item.setActive(true);
+    const QRectF handle = item.addColumnHandleRect();
+    item.setActive(false);
+    CHECK(handleSpot.isEmpty());
+    CHECK_FALSE(handle.isEmpty());
+    CHECK(item.hitTest(handle.center()).zone == TableGraphicsItem::Zone::None);
+
+    // The active state adds the handles; the tabs are the pointer's business.
+    item.setActive(true);
+    CHECK(item.showsTabs());
+    item.setHovered(false);
+    CHECK(item.isActive());
+    CHECK_FALSE(item.showsTabs());
+    CHECK(item.columnAxisRect().isEmpty());
+    CHECK(item.rowAxisRect().isEmpty());
+    CHECK(item.hitTest(columnTab).zone == TableGraphicsItem::Zone::Frame);
+    CHECK(item.hitTest(QPointF(60.0, -45.0)).zone == TableGraphicsItem::Zone::Title);
+    item.setActive(false);
+    item.setHovered(false);
+    CHECK(item.columnStripRect(1).isEmpty());
+    CHECK(item.boundingRect() == item.frameRect());
+}
+
+TEST_CASE("An idle table answers with its cells and its frame only", "[ui][tableitem]")
 {
     Fixture f(6, 4);
     TableGraphicsItem item(f.model, f.table());
@@ -370,6 +461,8 @@ TEST_CASE("Inactive tables report no chrome zones", "[ui][tableitem]")
         CHECK(hit.zone != TableGraphicsItem::Zone::Title);
         CHECK(hit.zone != TableGraphicsItem::Zone::ColumnAxis);
         CHECK(hit.zone != TableGraphicsItem::Zone::RowAxis);
+        CHECK(hit.zone != TableGraphicsItem::Zone::ColumnDivider);
+        CHECK(hit.zone != TableGraphicsItem::Zone::RowDivider);
         CHECK(hit.zone != TableGraphicsItem::Zone::MoveHandle);
         CHECK(hit.zone != TableGraphicsItem::Zone::AddColumnHandle);
         CHECK(hit.zone != TableGraphicsItem::Zone::AddRowHandle);
@@ -377,16 +470,18 @@ TEST_CASE("Inactive tables report no chrome zones", "[ui][tableitem]")
         return hit;
     };
 
-    const auto aboveCard = checkNoChrome(QPointF(60.0, -45.0)); // where the title would be
-    CHECK(aboveCard.zone == TableGraphicsItem::Zone::None);
-    const auto margin = checkNoChrome(QPointF(-3.0, -3.0));
-    CHECK(margin.zone == TableGraphicsItem::Zone::CardMargin);
+    const auto outside = checkNoChrome(QPointF(60.0, -75.0)); // clear above the row of the name
+    CHECK(outside.zone == TableGraphicsItem::Zone::None);
+    const auto name = checkNoChrome(QPointF(60.0, -45.0)); // the name shows, but is no control
+    CHECK(name.zone == TableGraphicsItem::Zone::Frame);
+    const auto corner = checkNoChrome(QPointF(-3.0, -3.0));
+    CHECK(corner.zone == TableGraphicsItem::Zone::Frame);
     const auto cell = checkNoChrome(QPointF(50.0, 40.0));
     CHECK(cell.zone == TableGraphicsItem::Zone::Cell);
     const auto handleSpot = checkNoChrome(QPointF(cw + 5.0, ch / 2.0)); // where [=] would be
-    CHECK(handleSpot.zone == TableGraphicsItem::Zone::CardMargin); // still inside the inactive card
-    const auto outside = checkNoChrome(QPointF(cw + 50.0, ch / 2.0));
-    CHECK(outside.zone == TableGraphicsItem::Zone::None);
+    CHECK(handleSpot.zone == TableGraphicsItem::Zone::Frame);
+    const auto far = checkNoChrome(QPointF(cw + 50.0, ch / 2.0));
+    CHECK(far.zone == TableGraphicsItem::Zone::None);
 }
 
 TEST_CASE("Cell controls answer their hit zone", "[ui][tableitem]")
@@ -410,7 +505,7 @@ TEST_CASE("Cell controls answer their hit zone", "[ui][tableitem]")
     CHECK(hit.control == TableGraphicsItem::Control::None);
 }
 
-TEST_CASE("Frozen header bands map hits to the pinned header cells", "[ui][tableitem]")
+TEST_CASE("Frozen header rows map hits to the pinned header row", "[ui][tableitem]")
 {
     Fixture f(6, 4);
     f.table().options.freezeHeaderRows = true;
@@ -435,14 +530,6 @@ TEST_CASE("Frozen header bands map hits to the pinned header cells", "[ui][table
     hit = item.hitTest(QPointF(50.0, 110.0));
     CHECK(hit.row == 4);
 
-    // Frozen header columns pin at the left edge the same way.
-    f.table().options.freezeHeaderCols = true;
-    item.syncGeometry();
-    const QRectF wideArea(200.0, 0.0, 800.0, 600.0);
-    hit = item.hitTest(QPointF(205.0, 40.0), wideArea);
-    CHECK(hit.zone == TableGraphicsItem::Zone::Cell);
-    CHECK(hit.col == 0);
-    CHECK(hit.row == 1);
 }
 
 // ---- display text -----------------------------------------------------------------
@@ -564,28 +651,62 @@ TEST_CASE("A hidden row leaves no gap and a merged block hides its grid lines", 
     // Inside the block: neither the horizontal nor the vertical inner line.
     CHECK(colourClose(painted.pixel(162.0, 52.0), QColor(Qt::white), 4));
     CHECK(colourClose(painted.pixel(215.0, 39.0), QColor(Qt::white), 4));
-    // Outside the block the same boundaries are ordinary gridlines (the line
-    // right of the header column is the thicker band border instead).
+    // Outside the block the same boundaries are ordinary gridlines.
     CHECK(colourClose(painted.pixel(50.0, 51.0), gridline, 2));
     CHECK(colourClose(painted.pixel(323.0, 39.0), gridline, 2));
 }
 
-TEST_CASE("The title text paints only while the table is active", "[ui][tableitem]")
+TEST_CASE("The name always paints, the tabs only while hovered, and the table casts no shadow", "[ui][tableitem]")
 {
     Fixture f(6, 4);
     TableGraphicsItem item(f.model, f.table());
     item.syncGeometry();
+    const QRectF area = item.cellAreaRect();
+    const QColor canvas = theme().canvasBackground;
 
-    item.setActive(true);
+    // Idle: the name shows above the band of the tabs, and the band is bare canvas.
     Rendered painted = render(item);
-    CHECK(painted.hasDarkPixel(item.titleRect()));
+    CHECK(painted.hasDarkPixel(item.titleTextRect()));
+    CHECK(colourClose(painted.pixel(150.0, -17.0), canvas, 0));
+    CHECK(colourClose(painted.pixel(-27.0, 40.0), canvas, 0));
 
+    // Hovered: the tabs are there, a little apart from the table.
+    item.setHovered(true);
+    painted = render(item);
+    const QRectF columnTab = item.columnStripRect(1);
+    const QRectF rowTab = item.rowStripRect(1);
+    REQUIRE_FALSE(columnTab.isEmpty());
+    REQUIRE_FALSE(rowTab.isEmpty());
+    CHECK(colourClose(painted.pixel(columnTab.left() + 6.0, columnTab.top() + 3.0), theme().tabFill, 2));
+    CHECK(colourClose(painted.pixel(rowTab.left() + 6.0, rowTab.top() + 3.0), theme().tabFill, 2));
+    CHECK(painted.hasDarkPixel(columnTab)); // the letter of the column
+    CHECK(painted.hasDarkPixel(rowTab)); // the number of the row
+    CHECK(painted.hasDarkPixel(item.rowStripRect(0))); // the header row is numbered 0
+    // The gap between the tabs and the table stays canvas.
+    CHECK(colourClose(painted.pixel(150.0, -2.5), canvas, 0));
+    CHECK(colourClose(painted.pixel(-2.5, 40.0), canvas, 0));
+
+    // No card and no shadow: right outside the table's border there is canvas.
+    item.setHovered(false);
+    painted = render(item);
+    CHECK(colourClose(painted.pixel(area.right() + 2.0, area.center().y()), canvas, 0));
+    CHECK(colourClose(painted.pixel(area.center().x(), area.bottom() + 2.0), canvas, 0));
+    CHECK(colourClose(painted.pixel(area.left() - 2.0, area.center().y()), canvas, 0));
+    CHECK(colourClose(painted.pixel(area.center().x(), -2.0), canvas, 0));
+    CHECK(colourClose(painted.pixel(area.right() + 2.0, area.bottom() + 2.0), canvas, 0));
+
+    // The handles belong to the active table alone.
+    item.setActive(true);
+    const QRectF handle = item.addColumnHandleRect();
+    const QRectF move = item.moveHandleRect();
+    painted = render(item);
+    CHECK(painted.hasDarkPixel(handle));
+    CHECK(painted.hasDarkPixel(move));
     item.setActive(false);
     painted = render(item);
-    const QRectF bounds = item.boundingRect();
-    const QRectF aboveCard(bounds.left(), bounds.top(), bounds.width(),
-        item.cardRect().top() - bounds.top()); // the shadow band above the card
-    CHECK_FALSE(painted.hasDarkPixel(aboveCard, 160));
+    CHECK_FALSE(painted.hasDarkPixel(handle));
+    CHECK_FALSE(painted.hasDarkPixel(move));
+    CHECK(painted.hasDarkPixel(item.titleTextRect()));
 }
 
 TEST_CASE("Frozen header rows repaint pinned at the viewport edge", "[ui][tableitem]")

@@ -93,6 +93,7 @@ core::Json exportedValue(const core::Grid& grid, const int rowPos, const int col
 std::string dumpJsonExport(const core::Grid& grid, const bool formatted, const core::FormatPool* formats,
     const core::FormatContext& context)
 {
+    // Row 0 is the header row, as in every grid.
     const int headerRow = grid.headerRows() - 1;
     core::Json array = core::Json::array();
     for (int rowPos = grid.firstBodyRow(); rowPos < grid.rowCount(); ++rowPos) {
@@ -104,8 +105,8 @@ std::string dumpJsonExport(const core::Grid& grid, const bool formatted, const c
             if (grid.isColHidden(colPos)) {
                 continue;
             }
-            // Key: the header text of the last header row, column letters as
-            // the fallback for unlabelled columns.
+            // Key: the column's header text, column letters as the fallback
+            // for unlabelled columns.
             std::string key = grid.valueAt(headerRow, colPos).toPlainString();
             if (key.empty()) {
                 key = core::columnLabel(colPos);
@@ -207,23 +208,23 @@ core::Status importJson(core::DocumentModel& model, const core::EntityId sheetId
         return core::Status::failure("JSON import", "expected an array of objects or an array of arrays");
     }
 
-    // Layout: keys/headers fill the header row, the header column stays free
-    // for row titles. Corner at (0, 0), headers at (0, 1..n), data at (1.., 1..).
+    // Layout: the keys/headers fill the header row (row 0), the data rows
+    // follow under them in the same columns.
     std::size_t width = headers.size();
     for (const auto& row : dataRows) {
         width = std::max(width, row.size());
     }
-    std::vector<std::vector<ImportedCell>> cells(dataRows.size() + 1, std::vector<ImportedCell>(width + 1));
+    std::vector<std::vector<ImportedCell>> cells(dataRows.size() + 1, std::vector<ImportedCell>(width));
     for (std::size_t column = 0; column < headers.size(); ++column) {
-        cells.front()[column + 1].text = headers[column];
+        cells.front()[column].text = headers[column];
     }
     for (std::size_t r = 0; r < dataRows.size(); ++r) {
         auto& target = cells[r + 1];
         for (std::size_t column = 0; column < dataRows[r].size(); ++column) {
-            target[column + 1] = std::move(dataRows[r][column]);
+            target[column] = std::move(dataRows[r][column]);
         }
     }
-    return attachImportedTable(model, sheetId, name, 1, 1, std::move(cells), outTable);
+    return attachImportedTable(model, sheetId, name, true, std::move(cells), outTable);
 }
 
 std::string exportJson(const core::Grid& grid, const bool formatted, const core::FormatContext& context)

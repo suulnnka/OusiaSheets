@@ -135,11 +135,11 @@ TEST_CASE("The formula editor opens under the column and previews what is typed"
 
     SECTION("below the anchor, or above it when there is no room")
     {
-        harness.open(2, "A1 + A2", QRectF(120, 100, 140, 30));
+        harness.open(2, "A0 + A1", QRectF(120, 100, 140, 30));
         CHECK(harness.editor.isVisible());
         CHECK(harness.editor.isEditing());
         CHECK(harness.editor.y() >= 130);
-        CHECK(harness.editor.source() == "A1 + A2");
+        CHECK(harness.editor.source() == "A0 + A1");
         CHECK(harness.editor.column() == fixture.column(2));
 
         // The header names the column by its table, its letter and its title.
@@ -152,7 +152,7 @@ TEST_CASE("The formula editor opens under the column and previews what is typed"
         }
         CHECK(title->text().toStdString() == expected);
 
-        harness.open(2, "A1", QRectF(120, 680, 140, 20));
+        harness.open(2, "A0", QRectF(120, 680, 140, 20));
         CHECK(harness.editor.y() + harness.editor.height() <= 700);
 
         harness.editor.close();
@@ -161,30 +161,30 @@ TEST_CASE("The formula editor opens under the column and previews what is typed"
 
     SECTION("the preview follows the text")
     {
-        harness.open(2, "A1 + A2");
+        harness.open(2, "A0 + A1");
         // Computed at once when the editor opens, for the first data row.
         CHECK(harness.editor.where().rowPos == 1);
-        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 5"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 1 行预览: 结果 = 5"));
 
         harness.editor.insertText(" * 2");
-        CHECK(harness.editor.source() == "A1 + A2 * 2");
+        CHECK(harness.editor.source() == "A0 + A1 * 2");
         settle();
-        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 8"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 1 行预览: 结果 = 8"));
 
         // The "=" that opened the editor is not part of the formula.
         harness.editor.close();
         harness.open(2, "");
         harness.editor.insertText("=");
-        harness.editor.insertText("A1");
-        CHECK(harness.editor.source() == "A1");
+        harness.editor.insertText("A0");
+        CHECK(harness.editor.source() == "A0");
 
         // A broken formula shows why.
-        harness.code()->setPlainText("A1 +");
+        harness.code()->setPlainText("A0 +");
         settle();
         CHECK(harness.status()->text().startsWith(QString::fromUtf8("错误")));
-        harness.code()->setPlainText("SUM(A1:A2) + SUM(1, 2)");
+        harness.code()->setPlainText("SUM(A0:A1) + SUM(1, 2)");
         settle();
-        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 8"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 1 行预览: 结果 = 8"));
 
         // Nothing typed: a hint. Nothing was written to the column all along.
         harness.code()->setPlainText("");
@@ -204,10 +204,10 @@ TEST_CASE("The formula editor opens under the column and previews what is typed"
         // A bare column is the column's value in the row being computed.
         harness.open(2, "A * 2", QRectF(120, 100, 140, 30), 3);
         CHECK(harness.editor.where().rowPos == 3);
-        CHECK(harness.status()->text() == QString::fromUtf8("第 4 行预览: 结果 = 20"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 3 行预览: 结果 = 20"));
         harness.editor.setPreviewRow(1);
-        CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 6"));
-        // A band row is no data row: the preview stays where it was.
+        CHECK(harness.status()->text() == QString::fromUtf8("第 1 行预览: 结果 = 6"));
+        // The header row is no data row: the preview stays where it was.
         harness.editor.setPreviewRow(0);
         CHECK(harness.editor.where().rowPos == 1);
         harness.editor.setPreviewRow(2);
@@ -215,7 +215,7 @@ TEST_CASE("The formula editor opens under the column and previews what is typed"
 
         // What a row offset reads for that row is shown before the result.
         harness.open(2, "A$1 + A", QRectF(120, 100, 140, 30), 4);
-        CHECK(harness.status()->text() == QString::fromUtf8("第 5 行预览: A$1 = 10 -> 结果 = 30"));
+        CHECK(harness.status()->text() == QString::fromUtf8("第 4 行预览: A$1 = 10 -> 结果 = 30"));
     }
 }
 
@@ -225,7 +225,7 @@ TEST_CASE("The formula editor reports its references for the canvas to outline",
     EditorHarness harness(fixture);
     QSignalSpy spy(&harness.editor, &ui::FormulaPopupEditor::referencesChanged);
 
-    harness.open(2, "A1:A3 + ");
+    harness.open(2, "A0:A2 + ");
     std::vector<ui::ReferenceHighlight> highlights = lastHighlights(spy);
     REQUIRE(highlights.size() == 1);
     CHECK(highlights[0].tableId == fixture.tableId);
@@ -235,9 +235,9 @@ TEST_CASE("The formula editor reports its references for the canvas to outline",
 
     // A reference picked on the canvas goes in at the caret and becomes the
     // one the next pick replaces.
-    const int inserted = harness.editor.insertReference("B2:B4");
+    const int inserted = harness.editor.insertReference("B1:B3");
     CHECK(inserted == 1);
-    CHECK(harness.editor.source() == "A1:A3 + B2:B4");
+    CHECK(harness.editor.source() == "A0:A2 + B1:B3");
     highlights = lastHighlights(spy);
     REQUIRE(highlights.size() == 2);
     CHECK(highlights[1].range == ui::CellRange{1, 1, 3, 1});
@@ -247,14 +247,14 @@ TEST_CASE("The formula editor reports its references for the canvas to outline",
     CHECK(*harness.editor.activeReference() == 1);
 
     // The second pick replaces the first one.
-    harness.editor.insertReference("B5");
-    CHECK(harness.editor.source() == "A1:A3 + B5");
+    harness.editor.insertReference("B4");
+    CHECK(harness.editor.source() == "A0:A2 + B4");
     highlights = lastHighlights(spy);
     REQUIRE(highlights.size() == 2);
     CHECK(highlights[1].range == ui::CellRange{4, 1, 4, 1});
 
     // A reference to a table that does not exist is left out.
-    harness.code()->setPlainText("不存在的表::A1 + A2");
+    harness.code()->setPlainText("不存在的表::A0 + A1");
     application().processEvents();
     highlights = lastHighlights(spy);
     REQUIRE(highlights.size() == 1);
@@ -269,35 +269,35 @@ TEST_CASE("The formula editor commits, cancels and asks to clear", "[ui][formula
     QSignalSpy cancelled(&harness.editor, &ui::FormulaPopupEditor::cancelled);
     QSignalSpy cleared(&harness.editor, &ui::FormulaPopupEditor::cleared);
 
-    harness.open(2, "A1 * 3");
+    harness.open(2, "A0 * 3");
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Return);
     REQUIRE(committed.count() == 1);
-    CHECK(committed.last().at(0).toString() == "A1 * 3");
+    CHECK(committed.last().at(0).toString() == "A0 * 3");
     CHECK_FALSE(harness.editor.isEditing());
 
-    harness.open(2, "A1");
+    harness.open(2, "A0");
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Escape);
     CHECK(cancelled.count() == 1);
     CHECK(committed.count() == 1);
     CHECK_FALSE(harness.editor.isEditing());
 
-    harness.open(2, "A1");
+    harness.open(2, "A0");
     QToolButton* accept = harness.editor.findChild<QToolButton*>("formulaAccept");
     REQUIRE(accept != nullptr);
     QTest::mouseClick(accept, Qt::LeftButton);
     CHECK(committed.count() == 2);
-    CHECK(committed.last().at(0).toString() == "A1");
+    CHECK(committed.last().at(0).toString() == "A0");
 
     // "清除公式" is offered for a column that has a formula only; it emits
     // nothing itself, the canvas turns the column back into a data column.
     QToolButton* clear = harness.editor.findChild<QToolButton*>("formulaClear");
     REQUIRE(clear != nullptr);
-    harness.open(2, "A1");
+    harness.open(2, "A0");
     CHECK_FALSE(clear->isEnabled());
     QTest::mouseClick(clear, Qt::LeftButton);
     CHECK(cleared.count() == 0);
-    REQUIRE(fixture.session.execute(std::make_unique<app::SetColumnFormulaCommand>(fixture.column(2), "A1")));
-    harness.open(2, "A1");
+    REQUIRE(fixture.session.execute(std::make_unique<app::SetColumnFormulaCommand>(fixture.column(2), "A0")));
+    harness.open(2, "A0");
     CHECK(clear->isEnabled());
     QTest::mouseClick(clear, Qt::LeftButton);
     REQUIRE(cleared.count() == 1);
@@ -307,7 +307,7 @@ TEST_CASE("The formula editor commits, cancels and asks to clear", "[ui][formula
     CHECK(fixture.session.model().tableById(fixture.tableId)->cols[2].isFormula());
 
     // Shift+Enter makes a new line inside a long formula instead.
-    harness.open(2, "A1 +");
+    harness.open(2, "A0 +");
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Return, Qt::ShiftModifier);
     CHECK(harness.editor.isEditing());
     CHECK(committed.count() == 2);
@@ -338,17 +338,17 @@ TEST_CASE("The formula editor completes function names and methods", "[ui][formu
 
     // After a dot: the methods of ranges and arrays.
     harness.open(2, "");
-    QTest::keyClicks(harness.code()->viewport(), "A1:A3.su");
+    QTest::keyClicks(harness.code()->viewport(), "A0:A2.su");
     application().processEvents();
     CHECK(harness.completion()->isVisible());
     REQUIRE(harness.completion()->count() == 1);
     CHECK(harness.completion()->item(0)->text().startsWith("sum "));
     QTest::keyClick(harness.code()->viewport(), Qt::Key_Tab);
-    CHECK(harness.editor.source() == "A1:A3.sum(");
+    CHECK(harness.editor.source() == "A0:A2.sum(");
     QTest::keyClicks(harness.code()->viewport(), ")");
     settle();
     INFO(harness.status()->text().toStdString());
-    CHECK(harness.status()->text() == QString::fromUtf8("第 2 行预览: 结果 = 5"));
+    CHECK(harness.status()->text() == QString::fromUtf8("第 1 行预览: 结果 = 5"));
 
     // Nothing is offered inside a string.
     harness.open(2, "\"");
@@ -373,7 +373,7 @@ TEST_CASE("Clicking a pill makes its reference the one a canvas pick replaces", 
     EditorHarness harness(fixture);
     QSignalSpy activated(&harness.editor, &ui::FormulaPopupEditor::referenceActivated);
 
-    harness.open(2, "A1:A3 + B2");
+    harness.open(2, "A0:A2 + B1");
     QTextEdit* code = harness.code();
     QTextCursor cursor = code->textCursor();
     cursor.setPosition(2); // inside the first reference
@@ -385,8 +385,8 @@ TEST_CASE("Clicking a pill makes its reference the one a canvas pick replaces", 
     REQUIRE(harness.editor.activeReference().has_value());
     CHECK(*harness.editor.activeReference() == 0);
 
-    harness.editor.insertReference("B2:B4");
-    CHECK(harness.editor.source() == "B2:B4 + B2");
+    harness.editor.insertReference("B1:B3");
+    CHECK(harness.editor.source() == "B1:B3 + B1");
 }
 
 TEST_CASE("The summary bar adds up the selected cells", "[ui][summary-bar]")
@@ -423,11 +423,11 @@ TEST_CASE("The summary bar adds up the selected cells", "[ui][summary-bar]")
 
     SECTION("how a selection is written")
     {
-        CHECK(SummaryBar::rangeText(CellRange{1, 1, 1, 1}, 6, 3) == "B2");
-        CHECK(SummaryBar::rangeText(CellRange{1, 1, 3, 2}, 6, 3) == "B2:C4");
+        CHECK(SummaryBar::rangeText(CellRange{1, 1, 1, 1}, 6, 3) == "B1");
+        CHECK(SummaryBar::rangeText(CellRange{1, 1, 3, 2}, 6, 3) == "B1:C3");
         CHECK(SummaryBar::rangeText(CellRange{0, 1, 5, 1}, 6, 3) == "B");
         CHECK(SummaryBar::rangeText(CellRange{0, 1, 5, 2}, 6, 3) == "B:C");
-        CHECK(SummaryBar::rangeText(CellRange{1, 0, 3, 2}, 6, 3) == "2:4");
+        CHECK(SummaryBar::rangeText(CellRange{1, 0, 3, 2}, 6, 3) == "1:3");
         CHECK(SummaryBar::rangeText(CellRange{0, 0, 5, 2}, 6, 3) == QString::fromUtf8("全部单元格"));
     }
 
@@ -463,13 +463,13 @@ TEST_CASE("The summary bar adds up the selected cells", "[ui][summary-bar]")
         state.currentRow = 1;
         state.currentCol = 0;
         bar.setSelection(state);
-        CHECK(bar.selectionText() == QString::fromUtf8("选区: ") + "A2");
+        CHECK(bar.selectionText() == QString::fromUtf8("选区: ") + "A1");
         CHECK_FALSE(sum->isVisibleTo(&bar));
 
         // A range: the figures, and a click copies one.
         state.cells = CellRange{0, 0, 3, 0};
         bar.setSelection(state);
-        CHECK(bar.selectionText() == QString::fromUtf8("选区: ") + "A1:A4");
+        CHECK(bar.selectionText() == QString::fromUtf8("选区: ") + "A0:A3");
         CHECK(count->isVisibleTo(&bar));
         CHECK(count->text() == QString::fromUtf8("计数: 4"));
         CHECK(sum->text() == QString::fromUtf8("求和: 10"));

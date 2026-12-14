@@ -24,13 +24,14 @@ class Table;
 namespace ousia::ui {
 
 // One table or query table on the canvas, painted as a single item (doc 02
-// section 3.2): a white rounded card holding the cell area, and — while the
-// table is active — its name, the strips with the column letters and row
-// numbers, and the handles that add rows and columns.
+// section 3.2): the cell area, its name above it and — while the pointer is
+// over the table or the table is active — the detached tabs with the column
+// letters and the row numbers. An active table also shows the handles that
+// move it and add rows and columns.
 //
 // Item coordinates: (0, 0) is the top-left corner of the cell area, which is
-// also what core::CanvasObject's bounds describe. The chrome lies above and
-// to the left of it, at negative coordinates; pos() is set from the model.
+// also what core::CanvasObject's bounds describe. Everything else lies above
+// and to the left of it, at negative coordinates; pos() is set from the model.
 //
 // The item reads the model; it never changes it. What a click means is
 // decided by the caller from hitTest().
@@ -38,13 +39,17 @@ class TableGraphicsItem : public QGraphicsObject {
     Q_OBJECT
 
 public:
-    // Sizes of the decorations of the active table, in item coordinates.
+    // Sizes of the decorations, in item coordinates. The name has its own
+    // row above the tabs; the band of the tabs stays reserved while they are
+    // hidden, so that nothing moves when they appear.
     struct Chrome {
         double titleHeight = 30.0;       // the row with the table name (0 when the table shows no title)
-        double axisHeight = 24.0;        // the strip with the column letters
-        double axisWidth = 44.0;         // the strip with the row numbers
-        double padding = 6.0;            // card margin around the cell area
-        double handleRadius = 11.0;      // the (●) move handle, centred on the card's top-left corner
+        double axisHeight = 24.0;        // the column tabs
+        double axisWidth = 44.0;         // the row tabs
+        double gap = 5.0;                // between the table and its tabs, and between the tabs themselves
+        double tableRadius = 6.0;        // the corners of the cell area
+        double tabRadius = 5.0;          // the corners of a tab
+        double handleRadius = 11.0;      // the (●) move handle, at the left of the name
         double columnHandleWidth = 15.0; // [=] next to the last column
         double columnHandleHeight = 34.0;
         double rowHandleHeight = 15.0;   // [||] below the last row
@@ -52,7 +57,7 @@ public:
         double cornerHandleRadius = 7.5; // [○] next to both
         double dividerTolerance = 5.0;   // how far from a boundary a click still resizes
         double dropArrowSize = 12.0;     // the v at the right of a strip cell
-        double formulaBadgeWidth = 20.0; // the fx badge in the strip cell of a formula column
+        double formulaBadgeWidth = 20.0; // the fx badge in the tab of a formula column
         double formulaBadgeHeight = 15.0;
     };
 
@@ -63,13 +68,13 @@ public:
         RowAxis,
         Title,
         MoveHandle,
-        ColumnDivider, // the boundary right of Hit::col, in the column strip
-        RowDivider,    // the boundary below Hit::row, in the row strip
+        ColumnDivider, // the boundary right of Hit::col, in the column tabs
+        RowDivider,    // the boundary below Hit::row, in the row tabs
         AddColumnHandle,
         AddRowHandle,
         AddCornerHandle,
-        CardMargin,
-        FormulaBadge,  // the fx badge in the strip cell of Hit::col, a formula column
+        Frame,         // the table's own area outside the cells and controls: the gaps around it, the rest of the name row
+        FormulaBadge,  // the fx badge in the tab of Hit::col, a formula column
     };
 
     // The control drawn inside a cell (PRD section 5), from the cell's controlJson.
@@ -101,9 +106,16 @@ public:
     // Rows, columns, sizes, flags or the table options changed: rebuilds the
     // geometry and repaints.
     void syncGeometry();
-    // The table has the focus and shows its chrome; inactive tables are plain cards.
+    // The table has the focus: it shows its tabs and handles.
     void setActive(bool active);
     bool isActive() const;
+    // The pointer is over the table: the tabs with the column letters and row
+    // numbers appear, detached from the table (doc 01 section 4.2).
+    void setHovered(bool hovered);
+    bool isHovered() const { return hovered_; }
+    // Whether the tabs are showing: they come with the pointer, and go with
+    // it, whether or not the table is the active one.
+    bool showsTabs() const { return hovered_; }
     // The selected cells of this table, drawn as a blue frame with a fill; unset clears it.
     void setSelection(std::optional<CellRange> selection);
     // Where the references of the column formula being edited point.
@@ -124,22 +136,24 @@ public:
     double contentHeight() const; // over the visible rows
 
     QRectF cellAreaRect() const;
-    // The card: the cell area, its margin, the row of the name and — of an
-    // active table — the strips.
-    QRectF cardRect() const;
+    // Everything that belongs to the table: the cell area, the band of its
+    // tabs, the row of the name and — of an active table — the handles.
+    QRectF frameRect() const;
     // The rectangle a cell occupies: a merged cell spans its whole range.
     QRectF cellRect(int row, int col) const;
     QRectF rangeRect(const CellRange& range) const;
-    // The strip cell of column *col* of an active table.
+    // The tab of column *col*, or of row *row*, while the tabs are showing.
     QRectF columnStripRect(int col) const;
-    // The fx badge at the right of the strip cell of the formula column *col*:
-    // where a click opens the column's formula. Empty for a data column, a
-    // query table or an inactive table.
+    QRectF rowStripRect(int row) const;
+    // The fx badge at the right of the tab of the formula column *col*: where
+    // a click opens the column's formula. Empty for a data column, a query
+    // table or hidden tabs.
     QRectF formulaBadgeRect(int col) const;
-    // The whole row of the name of an active table (the handle included).
+    // The row of the name of an active table (the handle included).
     QRectF titleRect() const;
     // Where the name is written; shown whenever the table shows a title.
     QRectF titleTextRect() const;
+    // The band the tabs occupy while they show; empty otherwise.
     QRectF columnAxisRect() const;
     QRectF rowAxisRect() const;
     QRectF moveHandleRect() const;
@@ -156,8 +170,8 @@ public:
 
     // What *local* belongs to. *visibleArea* is the part of the item that is
     // on screen (an empty rectangle means all of it); where frozen header
-    // rows or columns are pinned inside it, a point there hits them. The fx
-    // badge of a formula column's strip cell is its own zone.
+    // rows are pinned inside it, a point there hits them. The fx badge of a
+    // formula column's tab is its own zone.
     Hit hitTest(const QPointF& local, const QRectF& visibleArea = QRectF()) const;
 
     // ---- painting ----------------------------------------------------------------------
@@ -181,6 +195,7 @@ private:
     std::unique_ptr<Metrics> metrics_;
     Chrome chrome_{};
     bool active_ = false;
+    bool hovered_ = false;
     std::optional<CellRange> selection_;
     std::vector<ReferenceHighlight> highlights_;
     std::vector<CellRange> pending_;

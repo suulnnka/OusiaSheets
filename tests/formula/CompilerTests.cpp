@@ -43,10 +43,9 @@ std::string compileText(FormulaFixture& fixture, std::string_view source)
     return result.ir.text;
 }
 
-// A header row of one row for *table*, with the titles *titles*.
+// The titles *titles* in the header row of *table*.
 void setTitles(Table& table, std::initializer_list<std::string_view> titles)
 {
-    table.options.headerRows = 1;
     int col = 0;
     for (const std::string_view title : titles) {
         table.cellOrCreate(table.rowIdAt(0), table.colIdAt(col++)).value = CellValue::text(std::string(title));
@@ -70,7 +69,7 @@ TEST_CASE("Tokenizer separates code from strings, templates and regex", "[formul
     CHECK(join(tokens) == "x|=|a|/|b|/|c|if|(|a|)|/re/|.|test|(|s|)|y|/=|2|");
 
     tokens.clear();
-    REQUIRE(JsTokenizer::tokenize("// A1 B2\n/* C3 */ 0x1F 1_000 3.5e-2 42n 收入表", tokens, &error));
+    REQUIRE(JsTokenizer::tokenize("// A0 B1\n/* C2 */ 0x1F 1_000 3.5e-2 42n 收入表", tokens, &error));
     CHECK(join(tokens) == "0x1F|1_000|3.5e-2|42n|收入表|");
     CHECK(tokens[0].type == TokenType::Number);
     CHECK(tokens[1].type == TokenType::Number);
@@ -90,12 +89,12 @@ TEST_CASE("References are recognised only where JavaScript has an identifier", "
 
     SECTION("a cell is named by its coordinates: an absolute reference")
     {
-        CHECK(compileText(fixture, "B2 + C2 * 0.13") == "__C(0) + __C(1) * 0.13");
-        CHECK(compileText(fixture, "SUM(B2:B9)") == "SUM(__R(0))");
-        CHECK(compileText(fixture, "IF(C2 >= 60, \"及格\", \"不及格\")") == "IF(__C(0) >= 60, \"及格\", \"不及格\")");
+        CHECK(compileText(fixture, "B1 + C1 * 0.13") == "__C(0) + __C(1) * 0.13");
+        CHECK(compileText(fixture, "SUM(B1:B8)") == "SUM(__R(0))");
+        CHECK(compileText(fixture, "IF(C1 >= 60, \"及格\", \"不及格\")") == "IF(__C(0) >= 60, \"及格\", \"不及格\")");
         // Lower case is a variable, never a coordinate.
         CHECK(compileText(fixture, "a1 + b2") == "a1 + b2");
-        const CompileResult r = compile("B2 + C2 * 0.13");
+        const CompileResult r = compile("B1 + C1 * 0.13");
         REQUIRE(r.ok);
         REQUIRE(r.ir.refs.size() == 2);
         CHECK(r.ir.refs[0].kind == RefSlot::Kind::CellAbs);
@@ -105,6 +104,16 @@ TEST_CASE("References are recognised only where JavaScript has an identifier", "
         CHECK(r.ir.refs[1].colId == fixture.table->colIdAt(2));
         CHECK_FALSE(r.ir.blockMode);
         CHECK_FALSE(r.ir.usesVolatile);
+
+        // The header row is row 0: A0 names its cell like any other, and the
+        // row it names is the table's first row.
+        CHECK(compileText(fixture, "A0 + B1") == "__C(0) + __C(1)");
+        const CompileResult header = compile("A0");
+        REQUIRE(header.ok);
+        REQUIRE(header.ir.refs.size() == 1);
+        CHECK(header.ir.refs[0].kind == RefSlot::Kind::CellAbs);
+        CHECK(header.ir.refs[0].rowId == fixture.table->rowIdAt(0));
+        CHECK(header.ir.refs[0].colId == fixture.table->colIdAt(0));
 
         // The lock marks of the classic spreadsheet are gone (doc 04 section
         // 2.4): "A$2" is column A two data rows up, and "$A$1" an ordinary
@@ -117,52 +126,52 @@ TEST_CASE("References are recognised only where JavaScript has an identifier", "
 
     SECTION("never inside literals, comments, property names or keys")
     {
-        CHECK(compileText(fixture, "'A1' + \"B2:B5\"") == "'A1' + \"B2:B5\"");
+        CHECK(compileText(fixture, "'A0' + \"B1:B4\"") == "'A0' + \"B1:B4\"");
         CHECK(compileText(fixture, "\"B$1\" + '余额$-1'") == "\"B$1\" + '余额$-1'");
-        CHECK(compileText(fixture, "`总计: ${SUM(B2:B5)}元`") == "`总计: ${SUM(__R(0))}元`");
-        CHECK(compileText(fixture, "// B2\nC3 /* D4 */") == "// B2\n__C(0) /* D4 */");
+        CHECK(compileText(fixture, "`总计: ${SUM(B1:B4)}元`") == "`总计: ${SUM(__R(0))}元`");
+        CHECK(compileText(fixture, "// B1\nC3 /* D3 */") == "// B1\n__C(0) /* D3 */");
         CHECK(compileText(fixture, "text.match(/ORD-(\\d+)/)") == "text.match(/ORD-(\\d+)/)");
-        CHECK(compileText(fixture, "data.B2 + obj?.A1 + item.单价") == "data.B2 + obj?.A1 + item.单价");
-        CHECK(compileText(fixture, "({ B2: 100, 单价: 50, v: C3 })") == "({ B2: 100, 单价: 50, v: __C(0) })");
-        CHECK(compileText(fixture, "A2?.match(/x/)?.[1] ?? \"无订单号\"") == "__C(0)?.match(/x/)?.[1] ?? \"无订单号\"");
+        CHECK(compileText(fixture, "data.B1 + obj?.A0 + item.单价") == "data.B1 + obj?.A0 + item.单价");
+        CHECK(compileText(fixture, "({ B1: 100, 单价: 50, v: C2 })") == "({ B1: 100, 单价: 50, v: __C(0) })");
+        CHECK(compileText(fixture, "A1?.match(/x/)?.[1] ?? \"无订单号\"") == "__C(0)?.match(/x/)?.[1] ?? \"无订单号\"");
     }
 
     SECTION("never where a local name shadows it")
     {
-        CHECK(compileText(fixture, "{ const B2 = 10; return B2 * 2; }") == "{ const B2 = 10; return B2 * 2; }");
+        CHECK(compileText(fixture, "{ const B1 = 10; return B1 * 2; }") == "{ const B1 = 10; return B1 * 2; }");
         CHECK(compileText(fixture, "(b2) => b2 * 2") == "(b2) => b2 * 2");
-        CHECK(compileText(fixture, "B2 => B2 + C3") == "B2 => B2 + __C(0)");
-        CHECK(compileText(fixture, "x => x + B2") == "x => x + __C(0)");
+        CHECK(compileText(fixture, "B1 => B1 + C2") == "B1 => B1 + __C(0)");
+        CHECK(compileText(fixture, "x => x + B1") == "x => x + __C(0)");
         // The same for the names of columns.
         CHECK(compileText(fixture, "{ const 数量 = 5; return 数量 * 单价; }") == "{ const 数量 = 5; return 数量 * __C(0); }");
         CHECK(compileText(fixture, "(单价) => 单价 * 2") == "(单价) => 单价 * 2");
         CHECK(compileText(fixture, "function f(数量, { 单价 }) { return 数量 * 单价; } 金额")
             == "function f(数量, { 单价 }) { return 数量 * 单价; } __C(0)");
-        // A default value is evaluated, so C3 there is a reference; only the
+        // A default value is evaluated, so C2 there is a reference; only the
         // bound names are locals.
-        CHECK(compileText(fixture, "const { a1, b: c2 = C3 } = obj; B2") == "const { a1, b: c2 = __C(0) } = obj; __C(1)");
-        CHECK(compileText(fixture, "const [b2, [c3]] = arr; D4") == "const [b2, [c3]] = arr; __C(0)");
-        CHECK(compileText(fixture, "try { x } catch (e1) { e1 } B2") == "try { x } catch (e1) { e1 } __C(0)");
+        CHECK(compileText(fixture, "const { a1, b: c2 = C2 } = obj; B1") == "const { a1, b: c2 = __C(0) } = obj; __C(1)");
+        CHECK(compileText(fixture, "const [b2, [c3]] = arr; D3") == "const [b2, [c3]] = arr; __C(0)");
+        CHECK(compileText(fixture, "try { x } catch (e1) { e1 } B1") == "try { x } catch (e1) { e1 } __C(0)");
         CHECK(compileText(fixture, "for (const 数量 of list) { 数量 } 金额") == "for (const 数量 of list) { 数量 } __C(0)");
         CHECK(compileText(fixture, "for (数量 of list) { 数量 } 金额") == "for (数量 of list) { 数量 } __C(0)");
-        CHECK(compileText(fixture, "class B2 { m(C3) { return C3; } } D4") == "class B2 { m(C3) { return C3; } } __C(0)");
+        CHECK(compileText(fixture, "class B1 { m(C2) { return C2; } } D3") == "class B1 { m(C2) { return C2; } } __C(0)");
     }
 
     SECTION("colons that are not range separators")
     {
         // A conditional's colon, and a range inside its true branch.
-        CHECK(compileText(fixture, "x ? B2 : C3") == "x ? __C(0) : __C(1)");
-        CHECK(compileText(fixture, "x ? B2:C3 : D4") == "x ? __R(0) : __C(1)");
-        CHECK(compileText(fixture, "x ? B2 : C3, y") == "x ? __C(0) : __C(1), y");
+        CHECK(compileText(fixture, "x ? B1 : C2") == "x ? __C(0) : __C(1)");
+        CHECK(compileText(fixture, "x ? B1:C2 : D3") == "x ? __R(0) : __C(1)");
+        CHECK(compileText(fixture, "x ? B1 : C2, y") == "x ? __C(0) : __C(1), y");
         // Nested conditionals: the first colon closes the inner question.
         CHECK(compileText(fixture, "a ? b ? x1 : y2 : z") == "a ? b ? x1 : y2 : z");
         // Labels, switch cases and object keys.
         CHECK(compileText(fixture, "{ loop1: for (;;) { break loop1; } }") == "{ loop1: for (;;) { break loop1; } }");
-        CHECK(compileText(fixture, "{ B2: for (;;) { break B2; } }") == "{ B2: for (;;) { break B2; } }");
-        CHECK(compileText(fixture, "switch (x) { case B2: return C3; case 3: return 4; default: return D4; }")
+        CHECK(compileText(fixture, "{ B1: for (;;) { break B1; } }") == "{ B1: for (;;) { break B1; } }");
+        CHECK(compileText(fixture, "switch (x) { case B1: return C2; case 3: return 4; default: return D3; }")
             == "switch (x) { case __C(0): return __C(1); case 3: return 4; default: return __C(2); }");
         CHECK(compileText(fixture, "({ 2: 3, a: x ? 1 : 2 })") == "({ 2: 3, a: x ? 1 : 2 })");
-        CHECK(compileText(fixture, "({ a: x ? { b: B2 } : { b: C3 } })") == "({ a: x ? { b: __C(0) } : { b: __C(1) } })");
+        CHECK(compileText(fixture, "({ a: x ? { b: B1 } : { b: C2 } })") == "({ a: x ? { b: __C(0) } : { b: __C(1) } })");
         // Column ranges where nothing else claims the colon.
         CHECK(compileText(fixture, "SUM(B:B)") == "SUM(__R(0))");
         CHECK(compileText(fixture, "SUM(B:D) + SUM(数量:金额)") == "SUM(__R(0)) + SUM(__R(1))");
@@ -171,11 +180,11 @@ TEST_CASE("References are recognised only where JavaScript has an identifier", "
 
     SECTION("statement blocks")
     {
-        const CompileResult block = compile("{\n  const rows = B2:C9.rows;\n  return rows.length + 数量;\n}");
+        const CompileResult block = compile("{\n  const rows = B1:C8.rows;\n  return rows.length + 数量;\n}");
         REQUIRE(block.ok);
         CHECK(block.ir.blockMode);
         CHECK(block.ir.text == "{\n  const rows = __R(0).rows;\n  return rows.length + __C(1);\n}");
-        const CompileResult statements = compile("const a = B2; return a * 2;");
+        const CompileResult statements = compile("const a = B1; return a * 2;");
         REQUIRE(statements.ok);
         CHECK(statements.ir.blockMode);
         CHECK(statements.ir.text == "const a = __C(0); return a * 2;");
@@ -183,22 +192,22 @@ TEST_CASE("References are recognised only where JavaScript has an identifier", "
 
     SECTION("volatile functions and reserved names are noticed")
     {
-        CompileResult result = compile("RAND() + B2 + NOW()");
+        CompileResult result = compile("RAND() + B1 + NOW()");
         REQUIRE(result.ok);
         CHECK(result.ir.usesVolatile);
-        result = compile("NOW + B2"); // not a call
+        result = compile("NOW + B1"); // not a call
         REQUIRE(result.ok);
         CHECK_FALSE(result.ir.usesVolatile);
         CHECK(result.ir.text == "NOW + __C(0)");
         CHECK_FALSE(compile("__C(0)").ok);
-        CHECK_FALSE(compile("B2 + __T1").ok);
+        CHECK_FALSE(compile("B1 + __T1").ok);
         CHECK_FALSE(compile("   ").ok);
         CHECK_FALSE(compile("'unterminated").ok);
     }
 
     SECTION("names outside the table stay compilable and become dangling")
     {
-        const CompileResult result = compile("Z99 + B2");
+        const CompileResult result = compile("Z98 + B1");
         REQUIRE(result.ok);
         CHECK(result.ir.refs[0].rowId == kInvalidId);
         CHECK(result.ir.refs[0].colId == kInvalidId);
@@ -251,8 +260,8 @@ TEST_CASE("A column formula reads its own table relative to the row it computes"
         CHECK(compileText(fixture, "x => x > 100") == "x => x > 100");
         CHECK(compile("a + b").ir.refs.empty());
 
-        // A cell name keeps its meaning: B2 is the cell, not the column B.
-        CHECK(ref("B2").kind == RefSlot::Kind::CellAbs);
+        // A cell name keeps its meaning: B1 is the cell, not the column B.
+        CHECK(ref("B1").kind == RefSlot::Kind::CellAbs);
     }
 
     SECTION("with a row offset")
@@ -341,7 +350,7 @@ TEST_CASE("Qualified references and whole columns", "[formula][compiler]")
 
     SECTION("cells of another table are named with the table")
     {
-        const FormulaIr ir = at(fixture.tableId, "收入表::B2:B8.filter(x => x > 100).avg()");
+        const FormulaIr ir = at(fixture.tableId, "收入表::B1:B7.filter(x => x > 100).avg()");
         CHECK(ir.text == "__R(0).filter(x => x > 100).avg()");
         REQUIRE(ir.refs.size() == 1);
         CHECK(ir.refs[0].tableId == income.id());
@@ -349,20 +358,20 @@ TEST_CASE("Qualified references and whole columns", "[formula][compiler]")
         CHECK(ir.refs[0].kind == RefSlot::Kind::RangeAbs);
         CHECK_FALSE(ir.refs[0].isSingleValue());
 
-        const FormulaIr quoted = at(fixture.tableId, "'2026 预算'::B2 * 1.05");
+        const FormulaIr quoted = at(fixture.tableId, "'2026 预算'::B1 * 1.05");
         REQUIRE(quoted.refs.size() == 1);
         CHECK(quoted.refs[0].tableId == budget.id());
         CHECK(quoted.refs[0].kind == RefSlot::Kind::CellAbs);
         CHECK(quoted.refs[0].rowId == budget.rowIdAt(1));
         CHECK(quoted.refs[0].colId == budget.colIdAt(1));
         const Location here{fixture.tableId, fixture.table->firstBodyRow(), 2};
-        CHECK(FormulaCompiler::renderSource(fixture.model, quoted, here) == "'2026 预算'::B2 * 1.05");
+        CHECK(FormulaCompiler::renderSource(fixture.model, quoted, here) == "'2026 预算'::B1 * 1.05");
 
         // Across sheets the full path is needed; the short name stays ambiguous.
-        const FormulaIr cross = at(fixture.tableId, "明细页::收入表::B2");
+        const FormulaIr cross = at(fixture.tableId, "明细页::收入表::B1");
         REQUIRE(cross.refs.size() == 1);
         CHECK(cross.refs[0].tableId == detail.id());
-        const FormulaIr ambiguous = at(fixture.tableId, "收入表::B2");
+        const FormulaIr ambiguous = at(fixture.tableId, "收入表::B1");
         REQUIRE(ambiguous.refs.size() == 1);
         CHECK(ambiguous.refs[0].tableId == income.id()); // the same sheet wins
     }
@@ -447,16 +456,16 @@ TEST_CASE("Reference text is built for the column formula editor", "[formula][co
     using Rect = Compiler::CellRect;
     SECTION("cells and rectangles, by their names")
     {
-        CHECK(Compiler::referenceText(fixture.model, here, fixture.tableId, Rect{1, 1, 1, 1}) == "B2");
-        CHECK(Compiler::referenceText(fixture.model, here, fixture.tableId, Rect{1, 1, 3, 2}) == "B2:C4");
-        CHECK(Compiler::referenceText(fixture.model, here, income.id(), Rect{0, 0, 0, 0}) == "收入::A1");
-        CHECK(Compiler::referenceText(fixture.model, here, income.id(), Rect{0, 0, 2, 1}, true) == "收入::A1:B3");
-        CHECK(Compiler::referenceText(fixture.model, here, fixture.tableId, Rect{0, 0, 0, 0}, true) == "数据::A1");
-        CHECK(Compiler::referenceText(fixture.model, here, budget.id(), Rect{0, 0, 0, 0}) == "'2026 预算'::A1");
+        CHECK(Compiler::referenceText(fixture.model, here, fixture.tableId, Rect{1, 1, 1, 1}) == "B1");
+        CHECK(Compiler::referenceText(fixture.model, here, fixture.tableId, Rect{1, 1, 3, 2}) == "B1:C3");
+        CHECK(Compiler::referenceText(fixture.model, here, income.id(), Rect{0, 0, 0, 0}) == "收入::A0");
+        CHECK(Compiler::referenceText(fixture.model, here, income.id(), Rect{0, 0, 2, 1}, true) == "收入::A0:B2");
+        CHECK(Compiler::referenceText(fixture.model, here, fixture.tableId, Rect{0, 0, 0, 0}, true) == "数据::A0");
+        CHECK(Compiler::referenceText(fixture.model, here, budget.id(), Rect{0, 0, 0, 0}) == "'2026 预算'::A0");
         // A sheet qualifier when the table lives on another sheet.
         Sheet& other = fixture.model.addSheet("明细页");
         Table& detail = fixture.model.addTable(other.id, "收入", 0.0, 0.0, 4, 2);
-        CHECK(Compiler::referenceText(fixture.model, here, detail.id(), Rect{0, 0, 0, 0}) == "明细页::收入::A1");
+        CHECK(Compiler::referenceText(fixture.model, here, detail.id(), Rect{0, 0, 0, 0}) == "明细页::收入::A0");
         // Outside the table: nothing to insert.
         CHECK(Compiler::referenceText(fixture.model, here, income.id(), Rect{0, 0, 9, 0}).empty());
         CHECK(Compiler::referenceText(fixture.model, here, kInvalidId, Rect{0, 0, 0, 0}).empty());
@@ -468,7 +477,7 @@ TEST_CASE("Reference text is built for the column formula editor", "[formula][co
         INFO(text);
         INFO(compiled.error);
         REQUIRE(compiled.ok);
-        CHECK(text == "收入::B2:C5.sum() * '2026 预算'::B3");
+        CHECK(text == "收入::B1:C4.sum() * '2026 预算'::B2");
         CHECK(FormulaCompiler::renderSource(fixture.model, compiled.ir, here) == text);
         REQUIRE(compiled.ir.refs.size() == 2);
         CHECK(compiled.ir.refs[1].kind == RefSlot::Kind::CellAbs);
@@ -508,7 +517,7 @@ TEST_CASE("Reference text is built for the column formula editor", "[formula][co
         CHECK_FALSE(Compiler::titleNeedsBrackets("金额", FormulaRuntime::globalNames()));
         CHECK(Compiler::titleNeedsBrackets("if", FormulaRuntime::globalNames()));
         CHECK(Compiler::titleNeedsBrackets("2026 单价", FormulaRuntime::globalNames()));
-        CHECK(Compiler::titleNeedsBrackets("B2", FormulaRuntime::globalNames()));
+        CHECK(Compiler::titleNeedsBrackets("B1", FormulaRuntime::globalNames()));
     }
 }
 
@@ -516,13 +525,13 @@ TEST_CASE("IFERROR arguments become thunks and render back", "[formula][compiler
 {
     FormulaFixture fixture;
     const auto env = environmentFor(fixture.model, fixture.tableId);
-    const CompileResult result = FormulaCompiler::compile("IFERROR (B2 / C2, \"x\") + ISERROR(D2)", env);
+    const CompileResult result = FormulaCompiler::compile("IFERROR (B1 / C1, \"x\") + ISERROR(D1)", env);
     INFO(result.error);
     REQUIRE(result.ok);
     CHECK(result.ir.text == "IFERROR__T1 (__C(0) / __C(1)__T2, \"x\"__T3) + ISERROR__T1(__C(2)__T3)");
     CHECK(FormulaCompiler::executable(result.ir) == "__iferror(() => (__C(0) / __C(1)), () => ( \"x\")) + __iserror(() =>(__C(2)))");
     const std::string rendered = FormulaCompiler::renderSource(fixture.model, result.ir, env.where);
-    CHECK(rendered == "IFERROR (B2 / C2, \"x\") + ISERROR(D2)");
+    CHECK(rendered == "IFERROR (B1 / C1, \"x\") + ISERROR(D1)");
 
     // The relative columns of the formula's own table read the same way.
     const CompileResult relative = FormulaCompiler::compile("IFERROR(数量 / 单价, 0)", env);
@@ -531,21 +540,21 @@ TEST_CASE("IFERROR arguments become thunks and render back", "[formula][compiler
     CHECK(FormulaCompiler::renderSource(fixture.model, relative.ir, env.where) == "IFERROR(数量 / 单价, 0)");
 
     // Nested calls keep their own argument lists.
-    const CompileResult nested = FormulaCompiler::compile("IFERROR(IFNA(B2, 0), f(C2, 2))", env);
+    const CompileResult nested = FormulaCompiler::compile("IFERROR(IFNA(B1, 0), f(C1, 2))", env);
     REQUIRE(nested.ok);
     CHECK(FormulaCompiler::executable(nested.ir) == "__iferror(() =>(__ifna(() =>(__C(0)), () => ( 0))), () => ( f(__C(1), 2)))");
-    CHECK(FormulaCompiler::renderSource(fixture.model, nested.ir, env.where) == "IFERROR(IFNA(B2, 0), f(C2, 2))");
+    CHECK(FormulaCompiler::renderSource(fixture.model, nested.ir, env.where) == "IFERROR(IFNA(B1, 0), f(C1, 2))");
 
     // Commas inside parentheses, including arrow parameters, belong to the
     // argument and do not split the thunk.
-    const CompileResult nestedCommas = FormulaCompiler::compile("IFERROR(f(B2, C2) * ((a, b) => a)(D2, 2), \"x\")", env);
+    const CompileResult nestedCommas = FormulaCompiler::compile("IFERROR(f(B1, C1) * ((a, b) => a)(D1, 2), \"x\")", env);
     REQUIRE(nestedCommas.ok);
     CHECK(FormulaCompiler::executable(nestedCommas.ir)
         == "__iferror(() =>(f(__C(0), __C(1)) * ((a, b) => a)(__C(2), 2)), () => ( \"x\"))");
-    CHECK(FormulaCompiler::renderSource(fixture.model, nestedCommas.ir, env.where) == "IFERROR(f(B2, C2) * ((a, b) => a)(D2, 2), \"x\")");
+    CHECK(FormulaCompiler::renderSource(fixture.model, nestedCommas.ir, env.where) == "IFERROR(f(B1, C1) * ((a, b) => a)(D1, 2), \"x\")");
 
     // A user variable named IFERROR is an ordinary identifier.
-    const CompileResult shadowed = FormulaCompiler::compile("const IFERROR = f; IFERROR(B2, 2)", env);
+    const CompileResult shadowed = FormulaCompiler::compile("const IFERROR = f; IFERROR(B1, 2)", env);
     REQUIRE(shadowed.ok);
     CHECK(shadowed.ir.text == "const IFERROR = f; IFERROR(__C(0), 2)");
 }
@@ -555,7 +564,7 @@ TEST_CASE("IR round-trips through JSON and exposes pill positions", "[formula][c
     FormulaFixture fixture;
     const Table& params = fixture.model.addTable(fixture.sheetId, "参数表", 500.0, 0.0, 4, 2);
     const auto env = environmentFor(fixture.model, fixture.tableId);
-    const CompileResult result = FormulaCompiler::compile("(余额$1 ?? 参数表::B2) + 数量 - 单价", env);
+    const CompileResult result = FormulaCompiler::compile("(余额$1 ?? 参数表::B1) + 数量 - 单价", env);
     INFO(result.error);
     REQUIRE(result.ok);
     CHECK(result.ir.text == "(__C(0) ?? __C(1)) + __C(2) - __C(3)");
@@ -594,11 +603,11 @@ TEST_CASE("IR round-trips through JSON and exposes pill positions", "[formula][c
     for (std::size_t i = 0; i < pills.size(); ++i) {
         CHECK(pills[i].slot == static_cast<int>(i));
     }
-    const std::string expected[]{"余额$1", "参数表::B2", "数量", "单价"};
+    const std::string expected[]{"余额$1", "参数表::B1", "数量", "单价"};
     for (std::size_t i = 0; i < pills.size(); ++i) {
         CHECK(rendered.substr(pills[i].start, pills[i].length) == expected[i]);
     }
-    CHECK(rendered == "(余额$1 ?? 参数表::B2) + 数量 - 单价");
+    CHECK(rendered == "(余额$1 ?? 参数表::B1) + 数量 - 单价");
 
     // A table that goes away turns the reference to it into #REF! in the text
     // (doc 04 section 3.2).
@@ -611,7 +620,7 @@ TEST_CASE("A column formula copied to another column takes its relative columns 
     FormulaFixture fixture;
     fixture.model.addTable(fixture.sheetId, "参数表", 500.0, 0.0, 4, 2);
     const CompileResult result
-        = FormulaCompiler::compile("数量 + B$1 + 参数表::B2 + SUM(B:B)", environmentFor(fixture.model, fixture.tableId, 1));
+        = FormulaCompiler::compile("数量 + B$1 + 参数表::B1 + SUM(B:B)", environmentFor(fixture.model, fixture.tableId, 1));
     INFO(result.error);
     REQUIRE(result.ok);
     REQUIRE(result.ir.refs.size() == 4);
@@ -620,7 +629,7 @@ TEST_CASE("A column formula copied to another column takes its relative columns 
     const ColumnKey to{fixture.tableId, fixture.table->colIdAt(3)};
     const FormulaIr moved = FormulaCompiler::shifted(fixture.model, result.ir, from, to);
     const Location atTarget{fixture.tableId, 1, 3};
-    CHECK(FormulaCompiler::renderSource(fixture.model, moved, atTarget) == "金额 + D$1 + 参数表::B2 + SUM(D:D)");
+    CHECK(FormulaCompiler::renderSource(fixture.model, moved, atTarget) == "金额 + D$1 + 参数表::B1 + SUM(D:D)");
     CHECK(moved.refs[0].kind == RefSlot::Kind::ColRel);
     CHECK(moved.refs[0].colId == fixture.table->colIdAt(2)); // A followed by two columns
     CHECK(moved.refs[1].colId == fixture.table->colIdAt(3));

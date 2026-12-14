@@ -4,6 +4,7 @@
 #include <QPoint>
 
 class QContextMenuEvent;
+class QEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QResizeEvent;
@@ -49,6 +50,7 @@ signals:
 
 protected:
     bool event(QEvent* event) override;
+    bool viewportEvent(QEvent* event) override;
     // The canvas keeps the keyboard; Tab navigates cells, not widgets.
     bool focusNextPrevChild(bool next) override;
     void wheelEvent(QWheelEvent* event) override;

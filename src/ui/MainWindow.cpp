@@ -21,7 +21,6 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
-#include <QComboBox>
 #include <QCursor>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -276,7 +275,7 @@ private:
                         matches_.push_back(Match{target, QString::fromStdString(text), computed, key});
                         auto* item = new QListWidgetItem(QString("%1 :: %2  %3%4   %5")
                                 .arg(QString::fromStdString(sheet.name), QString::fromStdString(table->name()),
-                                    QString::fromStdString(core::columnLabel(col)), QString::number(row + 1),
+                                    QString::fromStdString(core::columnLabel(col)), QString::number(row),
                                     QString::fromStdString(text)),
                             results_);
                         item->setData(Qt::UserRole, static_cast<qlonglong>(matches_.size() - 1));
@@ -433,10 +432,13 @@ QAction* MainWindow::action(const QString& name) const
 }
 
 QAction* MainWindow::addMenuAction(QMenu* menu, const QString& name, const QString& text, const QKeySequence& shortcut,
-    bool checkable)
+    bool checkable, const QString& icon)
 {
     auto* action = new QAction(text, this);
     action->setObjectName(name);
+    if (!icon.isEmpty()) {
+        action->setIcon(objectIcon(icon));
+    }
     if (!shortcut.isEmpty()) {
         action->setShortcut(shortcut);
     }
@@ -545,11 +547,14 @@ void MainWindow::buildMenus()
         toggleStyle([](core::CellStyle& style) { style.underline = !style.underline; });
     });
 
+    // Everything that goes onto the canvas is inserted from here (doc 01
+    // section 2.1); there is no second row of buttons for it.
     QMenu* insert = menuBar()->addMenu("插入(&I)");
-    connect(addMenuAction(insert, "insertTable", "表格"), &QAction::triggered, this, &MainWindow::insertTable);
-    connect(addMenuAction(insert, "insertChart", "图表"), &QAction::triggered, this, &MainWindow::insertChart);
-    connect(addMenuAction(insert, "insertText", "文本框"), &QAction::triggered, this, &MainWindow::insertText);
+    connect(addMenuAction(insert, "insertTable", "表格", {}, false, "table"), &QAction::triggered, this, &MainWindow::insertTable);
+    connect(addMenuAction(insert, "insertChart", "图表", {}, false, "chart"), &QAction::triggered, this, &MainWindow::insertChart);
+    connect(addMenuAction(insert, "insertText", "文本框", {}, false, "text"), &QAction::triggered, this, &MainWindow::insertText);
     QMenu* shapes = insert->addMenu("形状");
+    shapes->setIcon(objectIcon("shape"));
     const std::pair<const char*, const char*> kinds[]{
         {"rect", "矩形"}, {"rounded_rect", "圆角矩形"}, {"ellipse", "椭圆"}, {"triangle", "三角形"},
         {"diamond", "菱形"}, {"arrow", "箭头"}, {"line", "线条"}, {"star", "星形"},
@@ -558,7 +563,7 @@ void MainWindow::buildMenus()
         connect(addMenuAction(shapes, QString("insertShape:%1").arg(kind), text), &QAction::triggered, this,
             [this, kind = std::string(kind)] { insertShape(QString::fromStdString(kind)); });
     }
-    connect(addMenuAction(insert, "insertImage", "图片…"), &QAction::triggered, this, [this] {
+    connect(addMenuAction(insert, "insertImage", "图片…", {}, false, "media"), &QAction::triggered, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, "插入图片", QDir::homePath(),
             "图片 (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg);;所有文件 (*)");
         if (!path.isEmpty()) {
@@ -587,7 +592,6 @@ void MainWindow::buildMenus()
     connect(addMenuAction(table, "sortAscending", "按所选列升序排列"), &QAction::triggered, this, [this] { sortByColumn(false); });
     connect(addMenuAction(table, "sortDescending", "按所选列降序排列"), &QAction::triggered, this, [this] { sortByColumn(true); });
     table->addSeparator();
-    connect(addMenuAction(table, "toHeaderRows", "将所选行转为标题行"), &QAction::triggered, this, [this] { convertRowsToBand("header"); });
     connect(addMenuAction(table, "toFooterRows", "将所选行转为表尾行"), &QAction::triggered, this, [this] { convertRowsToBand("footer"); });
     connect(addMenuAction(table, "toBodyRows", "将所选行转为正文行"), &QAction::triggered, this, [this] { convertRowsToBand("body"); });
     table->addSeparator();
@@ -648,30 +652,9 @@ void MainWindow::buildToolBar()
     bar->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     bar->setIconSize(QSize(22, 22));
 
-    zoomBox_ = new QComboBox(bar);
-    zoomBox_->setEditable(true);
-    zoomBox_->setInsertPolicy(QComboBox::NoInsert);
-    zoomBox_->setCompleter(nullptr);
-    zoomBox_->setFixedSize(86, 28);
-    zoomBox_->setToolTip("缩放");
-    for (const int percent : {25, 50, 75, 100, 125, 150, 200, 300, 400}) {
-        zoomBox_->addItem(QString("%1%").arg(percent), percent);
-    }
-    zoomBox_->setCurrentText("100%");
-    bar->addWidget(zoomBox_);
-    connect(zoomBox_, &QComboBox::activated, this, [this](int) {
-        if (updatingZoom_) {
-            return;
-        }
-        bool ok = false;
-        const int percent = zoomBox_->currentText().remove('%').simplified().toInt(&ok);
-        if (ok && percent >= 25 && percent <= 400) {
-            canvas_->setZoomPercent(percent);
-        } else {
-            zoomBox_->setCurrentText(QString("%1%").arg(canvas_->zoomPercent()));
-        }
-    });
-
+    // What is inserted onto the canvas lives in the 插入 menu; the toolbar
+    // only keeps the tools that are no insertion. The zoom is in the 显示
+    // menu and on the summary bar.
     auto* spacer = new QWidget(bar);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     bar->addWidget(spacer);
@@ -687,21 +670,6 @@ void MainWindow::buildToolBar()
         });
         return button;
     };
-    addButton("表格", "table", "insertTable", "插入表格");
-    addButton("图表", "chart", "insertChart", "插入图表");
-    addButton("文本", "text", "insertText", "插入文本框");
-    auto* shape = addButton("形状", "shape", "insertShape:rect", "插入矩形；点击并按住可选择其他形状");
-    shape->setPopupMode(QToolButton::DelayedPopup);
-    auto* shapeMenu = new QMenu(shape);
-    const std::pair<const char*, const char*> kinds[]{
-        {"rect", "矩形"}, {"rounded_rect", "圆角矩形"}, {"ellipse", "椭圆"}, {"triangle", "三角形"},
-        {"diamond", "菱形"}, {"arrow", "箭头"}, {"line", "线条"}, {"star", "星形"},
-    };
-    for (const auto& [kind, text] : kinds) {
-        shapeMenu->addAction(QString::fromUtf8(text), this, [this, kind = QString(kind)] { insertShape(kind); });
-    }
-    shape->setMenu(shapeMenu);
-    addButton("媒体", "media", "insertImage", "插入图片");
     addButton("公式", "formula", "editColumnFormula", "编辑当前列的列公式（公式属于整列）");
     addButton("函数", "functions", "scriptLibrary", "JS 函数库 (Ctrl+Shift+J)");
 
@@ -735,9 +703,6 @@ void MainWindow::wireSession()
     connect(canvas_, &CanvasArea::selectionChanged, this, [this] { updateActions(); });
     connect(canvas_, &CanvasArea::messageRaised, this, &MainWindow::showMessages);
     connect(canvas_, &CanvasArea::zoomChanged, this, [this](int percent) {
-        updatingZoom_ = true;
-        zoomBox_->setCurrentText(QString("%1%").arg(percent));
-        updatingZoom_ = false;
         if (summary_ != nullptr) {
             summary_->setZoomPercent(percent);
         }
@@ -877,8 +842,8 @@ void MainWindow::updateActions()
     actions_.value("showCols")->setEnabled(axis && anyHidden(false));
     actions_.value("sortAscending")->setEnabled(axis && selection.cells->colCount() == 1);
     actions_.value("sortDescending")->setEnabled(axis && selection.cells->colCount() == 1);
+    // The header row is fixed; only the footer band can still take rows.
     const bool bandable = axis && table->rowCount() > 1;
-    actions_.value("toHeaderRows")->setEnabled(bandable && wholeRows);
     actions_.value("toFooterRows")->setEnabled(bandable && wholeRows);
     actions_.value("toBodyRows")->setEnabled(bandable && wholeRows);
     // A column formula belongs to one column: the selected one, or the one
@@ -1245,7 +1210,9 @@ void MainWindow::insertRows(bool above)
     if (table == nullptr || !selection.cells.has_value()) {
         return;
     }
-    const int first = above ? selection.cells->row1 : selection.cells->row2 + 1;
+    // Nothing goes in above the header row: rows asked for there appear right
+    // below it.
+    const int first = std::max(core::Table::kHeaderRow + 1, above ? selection.cells->row1 : selection.cells->row2 + 1);
     const int count = std::max(1, selection.cells->rowCount());
     if (session_.execute(std::make_unique<app::InsertRowsCommand>(table->id(), first, count))) {
         SelectionState next = selection;
@@ -1285,8 +1252,17 @@ void MainWindow::deleteAxis(bool rows)
     if (table == nullptr || !selection.cells.has_value()) {
         return;
     }
-    const int first = rows ? selection.cells->row1 : selection.cells->col1;
-    const int count = rows ? selection.cells->rowCount() : selection.cells->colCount();
+    int first = rows ? selection.cells->row1 : selection.cells->col1;
+    int count = rows ? selection.cells->rowCount() : selection.cells->colCount();
+    if (rows && first <= core::Table::kHeaderRow) {
+        // The header row is never removed; the rest of the selection goes.
+        count -= core::Table::kHeaderRow + 1 - first;
+        first = core::Table::kHeaderRow + 1;
+        if (count <= 0) {
+            showMessages("标题行不能删除");
+            return;
+        }
+    }
     std::unique_ptr<app::ICommand> command = rows
         ? std::unique_ptr<app::ICommand>(std::make_unique<app::RemoveRowsCommand>(table->id(), first, count))
         : std::unique_ptr<app::ICommand>(std::make_unique<app::RemoveColumnsCommand>(table->id(), first, count));
@@ -1355,8 +1331,8 @@ core::CellStyle MainWindow::effectiveStyle(const core::Table& table, int row, in
         if (const core::CellStyle* rowStyle = styles.find(record.styleId)) {
             overlayStyle(style, *rowStyle);
         }
-        if (const auto found = record.cells.find(table.colIdAt(col)); found != record.cells.end()) {
-            if (const core::CellStyle* own = styles.find(found->second.styleId)) {
+        if (const core::Cell* cell = table.cell(record.id, table.colIdAt(col)); cell != nullptr) {
+            if (const core::CellStyle* own = styles.find(cell->styleId)) {
                 overlayStyle(style, *own);
             }
         }
@@ -1716,7 +1692,6 @@ void MainWindow::showCanvasContextMenu()
         add("sortAscending");
         add("sortDescending");
         menu->addSeparator();
-        add("toHeaderRows");
         add("toFooterRows");
         add("toBodyRows");
         // The menu of a column strip offers the formula of the column (doc 01 section 4).
@@ -1931,25 +1906,19 @@ void MainWindow::convertRowsToBand(const QString& band)
     const int last = positions.back();
     const int count = table->rowCount();
     core::Table::Options options = table->options;
-    if (band == QLatin1String("header")) {
-        // Header rows are the top rows of the table: the rows above the
-        // selection become header rows with it.
-        if (last + 1 > core::Table::kMaxHeaderRows) {
-            showMessages("表格最多可以有 5 个标题行");
+    if (band == QLatin1String("footer")) {
+        // Footer rows are the bottom rows of the table, below the data rows
+        // and the header row.
+        if (first <= core::Table::kHeaderRow) {
+            showMessages("标题行不能转为表尾行");
             return;
         }
-        options.headerRows = last + 1;
-        options.footerRows = std::min(options.footerRows, std::max(0, count - options.headerRows - 1));
-    } else if (band == QLatin1String("footer")) {
-        // Footer rows are the bottom rows of the table.
         if (count - first > core::Table::kMaxFooterRows) {
             showMessages("表尾行必须是表格最下面的行，最多 5 行");
             return;
         }
         options.footerRows = count - first;
-        options.headerRows = std::min(options.headerRows, std::max(0, count - options.footerRows - 1));
     } else {
-        options.headerRows = std::min(options.headerRows, first);
         options.footerRows = std::min(options.footerRows, std::max(0, count - last - 1));
     }
     session_.execute(std::make_unique<app::SetTableOptionsCommand>(table->id(), options));

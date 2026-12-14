@@ -76,7 +76,7 @@ struct Fixture {
     core::Table& table() { return *model().tableById(tableId); }
 
     // The 2 x 2 copy source: a number, a text and a value with a bold style
-    // and a percent format. Column D is a formula column: "A2 * 2" in every
+    // and a percent format. Column D is a formula column: "A1 * 2" in every
     // data row.
     void fillCopySource()
     {
@@ -92,7 +92,7 @@ struct Fixture {
         REQUIRE(session.execute(std::make_unique<app::SetCellStylesCommand>(
             std::vector<core::CellKey>{keyAt(t, 2, 1)}, boldId, percentId)));
         REQUIRE(session.execute(std::make_unique<app::SetColumnFormulaCommand>(
-            core::ColumnKey{tableId, t.colIdAt(3)}, "A2 * 2")));
+            core::ColumnKey{tableId, t.colIdAt(3)}, "A1 * 2")));
     }
 
     // A text box on the canvas, added through its command.
@@ -164,7 +164,7 @@ TEST_CASE("Copying cells puts values, styles and formats on the clipboard; a pas
     CHECK(t.valueAt(2, 2).isEmpty());
     CHECK(t.valueAt(1, 3).number() == Catch::Approx(42.0)); // not the pasted "你好"
     CHECK(t.valueAt(2, 3).number() == Catch::Approx(42.0)); // nor the pasted 0.125
-    CHECK(t.cols[3].formulaSource == "A2 * 2");
+    CHECK(t.cols[3].formulaSource == "A1 * 2");
     CHECK(t.isComputed(2, 3));
 
     const core::Cell* styled = t.cell(t.rowIdAt(2), t.colIdAt(3));
@@ -263,7 +263,7 @@ TEST_CASE("Cutting a whole formula column takes its formula along, and a paste g
     REQUIRE(f.clipboard.pasteCells(f.tableId, 0, 4));
     CHECK_FALSE(f.failedSignalled);
     CHECK(t.cols[4].isFormula());
-    CHECK(t.cols[4].formulaSource == "A2 * 2");
+    CHECK(t.cols[4].formulaSource == "A1 * 2");
     for (int row = 1; row < 6; ++row) {
         CHECK(t.valueAt(row, 4).number() == Catch::Approx(42.0));
     }
@@ -394,7 +394,7 @@ TEST_CASE("Copying and pasting objects duplicates tables and text boxes in one u
     // The pasted table carries its cells and the formula of its column,
     // computed for its own rows.
     REQUIRE(pastedTable->cols[3].isFormula());
-    CHECK(pastedTable->cols[3].formulaSource == "A2 * 2");
+    CHECK(pastedTable->cols[3].formulaSource == "A1 * 2");
     CHECK(pastedTable->valueAt(1, 3).number() == Catch::Approx(42.0));
 
     // The copy is independent: its rows are new, and its formula reads them
@@ -418,17 +418,15 @@ TEST_CASE("Copying and pasting objects duplicates tables and text boxes in one u
 TEST_CASE("gridToCsv writes the body only and, on request, the bands", "[services][export]")
 {
     Fixture f;
-    // A small table of its own: one header row, one header column, two body
-    // rows and two body columns.
-    const core::EntityId gridId = f.model().addTable(f.sheetId, "导出", 700.0, 500.0, 3, 3).id();
-    f.model().cellAtPos(gridId, 0, 1).value = core::CellValue::text("Item");
-    f.model().cellAtPos(gridId, 0, 2).value = core::CellValue::text("Score");
-    f.model().cellAtPos(gridId, 1, 0).value = core::CellValue::text("#1");
-    f.model().cellAtPos(gridId, 1, 1).value = core::CellValue::text("alpha");
-    f.model().cellAtPos(gridId, 1, 2).value = core::CellValue::number(1.0);
-    f.model().cellAtPos(gridId, 2, 0).value = core::CellValue::text("#2");
-    f.model().cellAtPos(gridId, 2, 1).value = core::CellValue::text("beta");
-    f.model().cellAtPos(gridId, 2, 2).value = core::CellValue::number(2.25);
+    // A small table of its own: the header row over two data rows, named per
+    // column — there is no header column.
+    const core::EntityId gridId = f.model().addTable(f.sheetId, "导出", 700.0, 500.0, 3, 2).id();
+    f.model().cellAtPos(gridId, 0, 0).value = core::CellValue::text("Item");
+    f.model().cellAtPos(gridId, 0, 1).value = core::CellValue::text("Score");
+    f.model().cellAtPos(gridId, 1, 0).value = core::CellValue::text("alpha");
+    f.model().cellAtPos(gridId, 1, 1).value = core::CellValue::number(1.0);
+    f.model().cellAtPos(gridId, 2, 0).value = core::CellValue::text("beta");
+    f.model().cellAtPos(gridId, 2, 1).value = core::CellValue::number(2.25);
 
     QTemporaryDir dir;
     std::string error;
@@ -439,7 +437,7 @@ TEST_CASE("gridToCsv writes the body only and, on request, the bands", "[service
 
     const QString bandsPath = dir.filePath("bands.csv");
     REQUIRE(ui::files::gridToCsv(f.model(), gridId, bandsPath.toStdString(), ',', true, &error));
-    CHECK(readBinary(bandsPath) == ",Item,Score\r\n#1,alpha,1\r\n#2,beta,2.25");
+    CHECK(readBinary(bandsPath) == "Item,Score\r\nalpha,1\r\nbeta,2.25");
 
     // A query table writes its result; its header row is a band.
     auto query = std::make_unique<core::QueryTable>(core::kInvalidId, f.sheetId, "结果");

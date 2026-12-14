@@ -242,26 +242,33 @@ TEST_CASE("The 列 page of the inspector shows the formula of the selected colum
     CHECK(text->toPlainText() == QString::fromUtf8("（普通数据列，没有列公式）"));
     REQUIRE(p.session->undo());
     CHECK(grid.cols[1].isFormula());
-    CHECK(grid.valueAt(1, 1).number() == Catch::Approx(0.0)); // an empty A2, times two
+    CHECK(grid.valueAt(1, 1).number() == Catch::Approx(0.0)); // an empty A1, times two
 }
 
-TEST_CASE("Changing 标题行 runs a command that undo restores", "[panels][inspector]")
+TEST_CASE("Changing 表尾行 runs a command that undo restores; the header row is not a setting", "[panels][inspector]")
 {
     Panels p;
     auto& inspector = *p.inspector;
     ousia::core::Table& grid = p.table();
 
     inspector.setSelection(p.cellSelection(1, 0));
-    auto* spin = inspector.findChild<QSpinBox*>("headerRowsSpin");
+    // Every table has exactly one header row, row 0, and no header column:
+    // the table page has nothing to choose for either.
+    CHECK(inspector.findChild<QSpinBox*>("headerRowsSpin") == nullptr);
+    CHECK(inspector.findChild<QSpinBox*>("headerColsSpin") == nullptr);
+    CHECK(inspector.findChild<QWidget*>("freezeHeaderColsSwitch") == nullptr);
+    REQUIRE(grid.headerRows() == 1);
+    CHECK(grid.isHeaderRow(grid.rowIdAt(0)));
+
+    auto* spin = inspector.findChild<QSpinBox*>("footerRowsSpin");
     REQUIRE(spin != nullptr);
-    REQUIRE(spin->value() == grid.options.headerRows);
-    REQUIRE(spin->value() == 1);
+    REQUIRE(spin->value() == grid.options.footerRows);
 
     spin->setValue(2);
-    REQUIRE(grid.options.headerRows == 2);
+    REQUIRE(grid.options.footerRows == 2);
     REQUIRE(p.session->canUndo());
     REQUIRE(p.session->undo());
-    REQUIRE(grid.options.headerRows == 1);
+    REQUIRE(grid.options.footerRows == 0);
 }
 
 TEST_CASE("The document title edit changes the settings and is undoable", "[panels][inspector]")
@@ -444,7 +451,7 @@ TEST_CASE("Script library: the dependents list names the formula columns that ca
 
     // A column whose formula calls the module.
     const ousia::core::ColumnKey column{grid.id(), grid.colIdAt(1)};
-    REQUIRE(p.session->execute(std::make_unique<ousia::app::SetColumnFormulaCommand>(column, "twice(A2)")));
+    REQUIRE(p.session->execute(std::make_unique<ousia::app::SetColumnFormulaCommand>(column, "twice(A1)")));
 
     auto* dependents = library.findChild<QListWidget*>("dependentsList");
     REQUIRE(dependents != nullptr);

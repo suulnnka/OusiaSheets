@@ -74,6 +74,7 @@ TEST_CASE("Table order keys split gaps and rebalance when exhausted", "[core][ta
     Table& table = fixture.table();
     const std::int64_t step = Table::kOrderKeyStep;
     REQUIRE(keysOfRows(table) == std::vector<std::int64_t>{0, step, 2 * step});
+    const EntityId originalFront = table.rowIdAt(0);
 
     // Inserting repeatedly at the same spot halves the gap each time.
     for (int i = 0; i < 16; ++i) {
@@ -106,14 +107,36 @@ TEST_CASE("Table order keys split gaps and rebalance when exhausted", "[core][ta
     REQUIRE(fixture.events.events[1].rowIds.size() == 1);
     CHECK(table.rowPos(fixture.events.events[1].rowIds.front()) == 1);
 
-    // Inserting above the first row extends the key range downwards.
+    // Nothing goes in above the header row: a row asked for there is
+    // inserted right below it, as the inserted rows were above.
     fixture.events.clear();
-    fixture.model.insertRows(fixture.tableId, 0, 1);
-    CHECK(keysOfRows(table).front() == -step);
+    const auto belowHeader = fixture.model.insertRows(fixture.tableId, 0, 1);
+    REQUIRE(belowHeader.size() == 1);
+    CHECK(table.rowPos(belowHeader.front()) == 1);
+    CHECK(table.rowIdAt(0) == originalFront);
     CHECK(sortedKeys(table));
     REQUIRE(fixture.events.events.size() == 1); // no renumber: the new row only
     CHECK(fixture.events.events.front().rowChange == Change::RowChange::Inserted);
-    CHECK(fixture.events.events.front().rowIds.size() == 1);
+    CHECK(fixture.events.events.front().rowIds == belowHeader);
+}
+
+TEST_CASE("Inserting in front of the first column extends the key range downwards", "[core][table]")
+{
+    Fixture fixture(3, 3);
+    Table& table = fixture.table();
+    const std::int64_t step = Table::kOrderKeyStep;
+
+    fixture.events.clear();
+    const auto inserted = fixture.model.insertColumns(fixture.tableId, 0, 1);
+    REQUIRE(inserted.size() == 1);
+    std::vector<std::int64_t> keys;
+    for (const auto& column : table.cols) {
+        keys.push_back(column.orderKey);
+    }
+    CHECK(keys.front() == -step);
+    CHECK(std::is_sorted(keys.begin(), keys.end()));
+    REQUIRE(fixture.events.events.size() == 1); // no renumber: the new column only
+    CHECK(fixture.events.events.front().colChange == DocumentChangeEvent::ColumnChange::Inserted);
 }
 
 TEST_CASE("Table rows can be erased, moved and reordered", "[core][table]")
@@ -132,46 +155,47 @@ TEST_CASE("Table rows can be erased, moved and reordered", "[core][table]")
 
     SECTION("moving down")
     {
-        fixture.model.moveRows(fixture.tableId, 0, 1, 2);
+        fixture.model.moveRows(fixture.tableId, 1, 1, 3);
         REQUIRE(table.rowCount() == 5);
-        CHECK(table.rowIds() == std::vector<EntityId>{ids[1], ids[0], ids[2], ids[3], ids[4]});
+        CHECK(table.rowIds() == std::vector<EntityId>{ids[0], ids[2], ids[1], ids[3], ids[4]});
         CHECK(sortedKeys(table));
     }
 
-    SECTION("moving a block to the top extends the key range downwards")
+    SECTION("the header row stays on top")
     {
-        fixture.model.moveRows(fixture.tableId, 2, 2, 0);
-        REQUIRE(table.rowCount() == 5);
-        CHECK(table.rowIds() == std::vector<EntityId>{ids[2], ids[3], ids[0], ids[1], ids[4]});
-        const auto keys = keysOfRows(table);
-        CHECK(keys.front() == -2 * Table::kOrderKeyStep);
-        CHECK(std::is_sorted(keys.begin(), keys.end()));
-        const std::vector<EntityId> order = table.rowIds();
-        for (std::size_t i = 0; i < ids.size(); ++i) {
-            const auto expected = static_cast<int>(std::find(order.begin(), order.end(), ids[i]) - order.begin());
-            CHECK(table.rowPos(ids[i]) == expected);
-        }
-    }
-
-    SECTION("moving a block to the end")
-    {
-        fixture.model.moveRows(fixture.tableId, 0, 2, 5);
-        CHECK(table.rowIds() == std::vector<EntityId>{ids[2], ids[3], ids[4], ids[0], ids[1]});
+        // A move that would take it, or put another row above it, is cut back
+        // to the rows below it.
+        fixture.model.moveRows(fixture.tableId, 0, 1, 4);
+        fixture.model.moveRows(fixture.tableId, 3, 1, 0);
+        fixture.model.moveRows(fixture.tableId, 3, 1, 1);
+        CHECK(table.rowIds() == std::vector<EntityId>{ids[0], ids[3], ids[1], ids[2], ids[4]});
         CHECK(sortedKeys(table));
+        CHECK(table.rowIdAt(0) == ids[0]);
+        // It is never removed either: a removal that names it starts below it.
+        fixture.model.removeRows(fixture.tableId, 0, 2);
+        CHECK(table.rowIds() == std::vector<EntityId>{ids[0], ids[2], ids[4]});
+        fixture.model.removeRows(fixture.tableId, 0, 10);
+        CHECK(table.rowIds() == std::vector<EntityId>{ids[0]});
+        CHECK(table.headerRows() == 1);
+        CHECK(table.isHeaderRow(ids[0]));
+        CHECK_FALSE(table.isHeaderRow(ids[1]));
     }
 
     SECTION("reorder restores a stored order")
     {
-        const std::vector<EntityId> order{ids[4], ids[3], ids[2], ids[1], ids[0]};
+        const std::vector<EntityId> order{ids[0], ids[4], ids[3], ids[2], ids[1]};
         fixture.model.reorderRows(fixture.tableId, order);
         CHECK(table.rowIds() == order);
         CHECK(keysOfRows(table) == std::vector<std::int64_t>({0, Table::kOrderKeyStep, 2 * Table::kOrderKeyStep, 3 * Table::kOrderKeyStep, 4 * Table::kOrderKeyStep}));
         // A list that is not a permutation is ignored.
         fixture.model.reorderRows(fixture.tableId, {ids[0], ids[0], ids[1], ids[2], ids[3]});
         CHECK(table.rowIds() == order);
+        // So is one that does not keep the header row first.
+        fixture.model.reorderRows(fixture.tableId, {ids[1], ids[0], ids[2], ids[3], ids[4]});
+        CHECK(table.rowIds() == order);
     }
 
-    SECTION("columns follow the same rules")
+    SECTION("columns follow the same rules, without a band that stays")
     {
         REQUIRE(table.colCount() == 3);
         const std::vector<EntityId> colIds = table.colIds();
@@ -179,8 +203,18 @@ TEST_CASE("Table rows can be erased, moved and reordered", "[core][table]")
         CHECK(table.colIds() == std::vector<EntityId>{colIds[1], colIds[0], colIds[2]});
         fixture.model.moveColumns(fixture.tableId, 1, 1, 0);
         CHECK(table.colIds() == std::vector<EntityId>{colIds[0], colIds[1], colIds[2]});
+        // A block moved to the front extends the key range downwards.
+        fixture.model.moveColumns(fixture.tableId, 1, 2, 0);
+        CHECK(table.colIds() == std::vector<EntityId>{colIds[1], colIds[2], colIds[0]});
+        CHECK(table.cols.front().orderKey == -2 * Table::kOrderKeyStep);
+        std::vector<std::int64_t> keys;
+        for (const auto& column : table.cols) {
+            keys.push_back(column.orderKey);
+        }
+        CHECK(std::is_sorted(keys.begin(), keys.end()));
+        CHECK(table.colPos(colIds[2]) == 1);
         fixture.model.removeColumns(fixture.tableId, 1, 1);
-        CHECK(table.colIds() == std::vector<EntityId>{colIds[0], colIds[2]});
+        CHECK(table.colIds() == std::vector<EntityId>{colIds[1], colIds[0]});
     }
 }
 
@@ -230,20 +264,51 @@ TEST_CASE("Table header, footer and title lookups", "[core][table]")
     CHECK(table.footerRows() == 2);
     CHECK(table.bodyRowCount() == 5);
 
+    // Row 0 is the header row. Its cells are written like any other cell...
     fixture.model.cellAtPos(fixture.tableId, 0, 2).value = CellValue::text("单价");
     fixture.model.cellAtPos(fixture.tableId, 0, 3).value = CellValue::number(2026);
+    CHECK(table.hasCell(0, 2));
+    CHECK(table.valueAt(0, 2).text() == "单价");
     CHECK(table.columnByTitle("单价") == table.colIdAt(2));
     CHECK(table.columnByTitle("missing") == kInvalidId);
     CHECK(table.columnTitle(2) == "单价");
     CHECK(table.columnTitle(3) == "2026");
     CHECK(table.columnTitle(1).empty());
+    CHECK(table.isHeaderRow(table.rowIdAt(0)));
+    // ... but they are not data: each column keeps its own, and the header row
+    // itself holds no cells, so walking the row cells walks the data only.
+    CHECK(table.cols[2].header.value.text() == "单价");
+    CHECK(table.rows.front().cells.empty());
+    CHECK(table.cell(table.rowIdAt(0), table.colIdAt(3)) == &table.cols[3].header);
+    CHECK(table.cell(table.rowIdAt(1), table.colIdAt(2)) == nullptr);
+    CHECK(table.lastUsedRow() == -1); // nothing but titles so far
 
-    // Bands are clamped to the actual size.
-    table.options.headerRows = 5;
+    // Style and format of a header cell travel with it.
+    CellStyle bold;
+    bold.bold = true;
+    const std::int32_t style = fixture.model.internStyle(bold);
+    fixture.model.setCellStyle(fixture.tableId, table.rowIdAt(0), table.colIdAt(2), style);
+    CHECK(table.cols[2].header.styleId == style);
+    CHECK(table.cell(table.rowIdAt(0), table.colIdAt(2)) != nullptr);
+    fixture.model.eraseCell(fixture.tableId, table.rowIdAt(0), table.colIdAt(2));
+    CHECK(table.cols[2].header.isBlank());
+    CHECK(table.columnTitle(2).empty());
+    CHECK_FALSE(table.hasCell(0, 2));
+
+    // The header row is always shown, whatever asks otherwise.
+    fixture.model.setRowHidden(fixture.tableId, 0, true);
+    CHECK_FALSE(table.isRowHidden(0));
+    fixture.model.setRowHidden(fixture.tableId, 1, true);
+    CHECK(table.isRowHidden(1));
+
+    // Bands are clamped to the actual size; the header row stays what it is.
+    table.options.footerRows = 5;
+    fixture.model.setTableOptions(fixture.tableId, table.options);
     fixture.model.removeRows(fixture.tableId, 0, 6);
     CHECK(table.rowCount() == 2);
-    CHECK(table.headerRows() == 2);
-    CHECK(table.footerRows() == 0);
+    CHECK(table.headerRows() == 1);
+    CHECK(table.footerRows() == 1);
+    CHECK(table.bodyRowCount() == 0);
 }
 
 TEST_CASE("Table removal drops merged ranges that lose rows or columns", "[core][table]")
@@ -373,7 +438,6 @@ TEST_CASE("Document merge rules protect header and footer bands", "[core][docume
 
     CHECK_FALSE(fixture.model.mergeCells(fixture.tableId, 0, 1, 1, 1)); // header -> body
     CHECK_FALSE(fixture.model.mergeCells(fixture.tableId, 4, 1, 5, 1)); // body -> footer
-    CHECK_FALSE(fixture.model.mergeCells(fixture.tableId, 1, 0, 1, 1)); // header column -> body column
     CHECK_FALSE(fixture.model.mergeCells(fixture.tableId, 2, 1, 2, 1)); // single cell
 
     REQUIRE(fixture.model.mergeCells(fixture.tableId, 1, 1, 2, 2));
@@ -387,6 +451,15 @@ TEST_CASE("Document merge rules protect header and footer bands", "[core][docume
 
     fixture.model.unmergeCells(fixture.tableId, 3, 3);
     CHECK(table.mergedRanges.empty());
+
+    // There are no header columns: cells of the first column merge with
+    // their neighbours like any others.
+    REQUIRE(fixture.model.mergeCells(fixture.tableId, 2, 0, 2, 1));
+    CHECK(table.mergedRanges.size() == 1);
+    // The header row is one band of its own: its cells merge among themselves.
+    REQUIRE(fixture.model.mergeCells(fixture.tableId, 0, 0, 0, 1));
+    CHECK(table.mergedRanges.size() == 2);
+    CHECK_FALSE(fixture.model.mergeCells(fixture.tableId, 0, 2, 1, 2)); // header -> body
 }
 
 TEST_CASE("Document ids are never reused and clones are deep", "[core][document]")

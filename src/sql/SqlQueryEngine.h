@@ -102,7 +102,8 @@ public:
     //   * the short name "Table" is registered when it is unique in the document;
     //   * "Table$visible" exposes only rows that are neither hidden nor filtered out;
     //   * body rows only (header and footer rows excluded); the hidden column
-    //     _row_index carries the 1-based visual row number;
+    //     _row_index carries the row's number (the header row is 0), which is
+    //     also the rowid;
     //   * query tables take part only with a successful, non-empty result.
     core::Status refreshSchema(const core::DocumentModel& document);
 

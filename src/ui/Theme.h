@@ -27,11 +27,15 @@ struct Theme {
     double cardShadowBlur = 18.0;
     double cardShadowOffset = 4.0;
 
-    // ---- chrome of the active table: name, row and column strips, handles -------------
+    // ---- chrome of the active table: name, row and column tabs, handles ---------------
     QColor chromeFill{"#F7F8FA"};
     QColor chromeText{"#6B7280"};
     QColor chromeBorder{"#D5DAE1"};
-    // The strip cell of a selected row or column.
+    // The row and column tabs of a hovered or active table. They float over
+    // the canvas, detached from the table, so they are a shade darker than it.
+    QColor tabFill{"#E3E6EB"};
+    QColor tabBorder{"#C9CFD8"};
+    // The tab of a selected row or column.
     QColor chromeSelectedFill{"#DCEBFF"};
     QColor titleText{"#1D2433"};
     QColor handleFill{"#FFFFFF"};

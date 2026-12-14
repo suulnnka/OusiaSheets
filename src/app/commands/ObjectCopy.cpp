@@ -91,6 +91,8 @@ std::unique_ptr<core::Table> copyTable(const core::Table& origin, core::EntityId
         // rows are bound too (below). The source text is rendered again once
         // the table is on its sheet, with the copies' names.
         copy.formulaSource = column.formulaSource;
+        // The header cell is the column's own, not one of the row cells.
+        copy.header = column.header;
     }
     for (const core::Table::Row& row : origin.rows) {
         core::Table::Row& copy = table->appendRow(ids.copyOf(row.id), row.orderKey, row.height);

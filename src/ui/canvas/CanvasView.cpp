@@ -39,6 +39,9 @@ CanvasView::CanvasView(QWidget* parent)
     setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     // Keyboard input belongs to the controller; the corner must not steal it.
     viewport()->setFocusPolicy(Qt::StrongFocus);
+    // The pointer is followed with no button pressed: the row and column tabs
+    // of a table come with a hover (doc 01 section 4.2).
+    viewport()->setMouseTracking(true);
     if (QWidget* corner = cornerWidget()) {
         corner->setFocusPolicy(Qt::NoFocus);
     }
@@ -62,6 +65,16 @@ bool CanvasView::event(QEvent* event)
         }
     }
     return QGraphicsView::event(event);
+}
+
+bool CanvasView::viewportEvent(QEvent* event)
+{
+    // The pointer leaving the viewport is the one mouse event the controller
+    // does not see through the mouse handlers.
+    if (event->type() == QEvent::Leave && controller_ != nullptr) {
+        controller_->onLeave();
+    }
+    return QGraphicsView::viewportEvent(event);
 }
 
 bool CanvasView::focusNextPrevChild(bool /*next*/)

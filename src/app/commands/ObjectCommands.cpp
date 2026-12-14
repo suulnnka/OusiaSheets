@@ -74,7 +74,8 @@ std::unique_ptr<core::Table> makeTable(const core::DocumentModel& model, core::E
 {
     auto table = std::make_unique<core::Table>(core::kInvalidId, sheetId, std::move(name));
     table->setBounds(core::Rect{x, y, 0.0, 0.0});
-    rowCount = std::clamp(rowCount, 1, 1000000);
+    // The rows counted include the header row, which every table has.
+    rowCount = std::clamp(rowCount, core::Table::kHeaderRow + 1, 1000000);
     colCount = std::clamp(colCount, 1, 16384);
     // DocumentModel::allocId() is non-const, but the ids must come from the
     // document so that they can never clash with existing ones.

@@ -244,23 +244,20 @@ bool toSvg(const core::DocumentModel& document, const std::vector<core::CanvasOb
 // ---- body view of a grid --------------------------------------------------------------------
 
 // A read-only view of the body cells of a grid: the header and footer rows
-// and the header columns are cut off, so io::exportDelimited writes the body
-// only when asked to.
+// are cut off, so io::exportDelimited writes the body only when asked to.
 class GridBodyView final : public core::Grid {
 public:
     explicit GridBodyView(const core::Grid& base)
         : base_(base)
         , row0_(base.headerRows())
-        , col0_(base.headerCols())
         , rows_(std::max(0, base.rowCount() - base.headerRows() - base.footerRows()))
-        , cols_(std::max(0, base.colCount() - base.headerCols()))
     {
     }
 
     core::EntityId id() const override { return base_.id(); }
     const std::string& name() const override { return base_.name(); }
     int rowCount() const override { return rows_; }
-    int colCount() const override { return cols_; }
+    int colCount() const override { return base_.colCount(); }
     bool isQueryTable() const override { return base_.isQueryTable(); }
 
     int rowPos(core::EntityId rowId) const override
@@ -268,50 +265,33 @@ public:
         const int pos = base_.rowPos(rowId);
         return pos >= row0_ ? pos - row0_ : -1;
     }
-    int colPos(core::EntityId colId) const override
-    {
-        const int pos = base_.colPos(colId);
-        return pos >= col0_ ? pos - col0_ : -1;
-    }
-    core::EntityId rowIdAt(int rowPosValue) const override
-    {
-        return base_.rowIdAt(rowPosValue + row0_);
-    }
-    core::EntityId colIdAt(int colPosValue) const override
-    {
-        return base_.colIdAt(colPosValue + col0_);
-    }
+    int colPos(core::EntityId colId) const override { return base_.colPos(colId); }
+    core::EntityId rowIdAt(int rowPosValue) const override { return base_.rowIdAt(rowPosValue + row0_); }
+    core::EntityId colIdAt(int colPosValue) const override { return base_.colIdAt(colPosValue); }
 
     int headerRows() const override { return 0; }
-    int headerCols() const override { return 0; }
     int footerRows() const override { return 0; }
     bool isRowHidden(int rowPosValue) const override { return base_.isRowHidden(rowPosValue + row0_); }
-    bool isColHidden(int colPosValue) const override { return base_.isColHidden(colPosValue + col0_); }
+    bool isColHidden(int colPosValue) const override { return base_.isColHidden(colPosValue); }
 
     bool hasCell(int rowPosValue, int colPosValue) const override
     {
-        return base_.hasCell(rowPosValue + row0_, colPosValue + col0_);
+        return base_.hasCell(rowPosValue + row0_, colPosValue);
     }
     const core::CellValue& valueAt(int rowPosValue, int colPosValue) const override
     {
-        return base_.valueAt(rowPosValue + row0_, colPosValue + col0_);
+        return base_.valueAt(rowPosValue + row0_, colPosValue);
     }
     std::int32_t formatIdAt(int rowPosValue, int colPosValue) const override
     {
-        return base_.formatIdAt(rowPosValue + row0_, colPosValue + col0_);
+        return base_.formatIdAt(rowPosValue + row0_, colPosValue);
     }
-    core::EntityId columnByTitle(std::string_view title) const override
-    {
-        const int pos = base_.colPos(base_.columnByTitle(title));
-        return pos >= col0_ && pos < col0_ + cols_ ? base_.colIdAt(pos) : core::kInvalidId;
-    }
+    core::EntityId columnByTitle(std::string_view title) const override { return base_.columnByTitle(title); }
 
 private:
     const core::Grid& base_;
     int row0_ = 0;
-    int col0_ = 0;
     int rows_ = 0;
-    int cols_ = 0;
 };
 
 } // namespace

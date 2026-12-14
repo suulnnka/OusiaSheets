@@ -17,6 +17,7 @@
 #include "core/types/ErrorCode.h"
 #include "formula/FormulaEngine.h"
 #include "storage/DocumentRepository.h"
+#include "storage/SchemaMigrator.h"
 
 #include <QCoreApplication>
 
@@ -655,7 +656,7 @@ TEST_CASE("The coordinator computes and maintains formulas", "[app][session][rec
 
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 0, 0), core::CellValue::number(3))));
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 1, 0), core::CellValue::number(4))));
-    REQUIRE(f.execute(columnFormula(t, 1, "A1 + A2")));
+    REQUIRE(f.execute(columnFormula(t, 1, "A0 + A1")));
     CHECK(isNumber(f.value(t, 2, 1), 7)); // computed inside the unit of work, without a manual recalc
     CHECK(t.isComputed(2, 1));
     CHECK(t.cols[1].isFormula());
@@ -677,25 +678,79 @@ TEST_CASE("The coordinator computes and maintains formulas", "[app][session][rec
     CHECK(isNumber(f.value(t, 0, 0), 3));
     REQUIRE(f.session.redo());
 
-    // Inserting two rows above rewrites the displayed source and keeps the
-    // value: the reference follows the row it names.
+    // Inserting two rows under the header rewrites the displayed source and
+    // keeps the value: the reference follows the row it names. The header
+    // row stays where it is, so A0 still reads it.
     REQUIRE(f.execute(std::make_unique<InsertRowsTestCommand>(t.id(), 0, 2)));
-    CHECK(t.cols[1].formulaSource == "A3 + A4");
+    CHECK(t.cols[1].formulaSource == "A0 + A3");
     CHECK(isNumber(f.value(t, 4, 1), 7));
-    CHECK(f.session.formulas().renderSource(core::ColumnKey{t.id(), t.colIdAt(1)}) == "A3 + A4");
+    CHECK(f.session.formulas().renderSource(core::ColumnKey{t.id(), t.colIdAt(1)}) == "A0 + A3");
 
     // A formula in another table reads the starter table; removing it turns #REF!.
     auto addTable = std::make_unique<AddTableTestCommand>(f.sheetId(), "结果", 3, 2);
     AddTableTestCommand* addTablePtr = addTable.get();
     REQUIRE(f.execute(std::move(addTable)));
     core::Table& other = *f.session.model().tableById(addTablePtr->tableId());
-    REQUIRE(f.execute(columnFormula(other, 0, "表格::A4")));
+    REQUIRE(f.execute(columnFormula(other, 0, "表格::A3")));
     CHECK(isNumber(f.value(other, 1, 0), 4));
 
     const core::EntityId starterId = t.id(); // the table dies with the command below
     REQUIRE(f.execute(std::make_unique<RemoveObjectTestCommand>(starterId)));
     CHECK(isError(f.value(other, 1, 0), core::ErrorCode::Ref));
     CHECK(f.session.model().tableById(starterId) == nullptr);
+}
+
+TEST_CASE("Opening a file of the old header format migrates it and tells once what changed", "[app][session][migrator]")
+{
+    TempDir dir("old-format-file"); // not the fixture's directory: that one is wiped on construction
+    const std::filesystem::path file = dir.file("旧版.ousia");
+    {
+        // A file as version 2 of the format wrote it — two header rows over a
+        // data row — reached through the format's own migration chain.
+        storage::SqliteConnection db;
+        REQUIRE(db.open(file, storage::SqliteConnection::OpenMode::ReadWriteCreate).ok);
+        REQUIRE(db.exec("CREATE TABLE user_pref(key TEXT PRIMARY KEY, value TEXT)").ok);
+        std::string log;
+        REQUIRE(storage::SchemaMigrator::prepareTo(db, 2, file.string(), &log).ok);
+        REQUIRE(db.exec(
+            "INSERT INTO sheets(id, name, order_key, created_at, updated_at) VALUES (1, '概览', 0, 1, 1);"
+            "INSERT INTO canvas_objects(id, sheet_id, obj_type, name) VALUES (10, 1, 'table', '预算');"
+            "INSERT INTO tables(object_id, header_rows) VALUES (10, 2);"
+            "INSERT INTO table_rows(id, table_id, order_key) VALUES (100, 10, 0), (101, 10, 65536), (102, 10, 131072);"
+            "INSERT INTO table_cols(id, table_id, order_key) VALUES (200, 10, 0), (201, 10, 65536);"
+            "INSERT INTO cells(table_id, row_id, col_id, value_type, raw_text) VALUES"
+            " (10, 100, 200, 2, '旧'), (10, 101, 200, 2, '数量'), (10, 101, 201, 2, '单价');"
+            "INSERT INTO cells(table_id, row_id, col_id, value_type, num_value) VALUES (10, 102, 200, 1, 3.0);").ok);
+        db.close();
+        std::filesystem::remove(file.string() + ".bak");
+    }
+
+    SessionFixture f("migration-notice");
+    std::string openError;
+    const bool opened = f.session.open(file.string(), &openError);
+    INFO("open failed: " << openError);
+    REQUIRE(opened);
+    const core::Table* table = f.session.model().tableById(10);
+    REQUIRE(table != nullptr);
+    // The row that named the columns is the header row now, row 0; the header
+    // row above it is a data row under it, and nothing was lost.
+    CHECK(table->rowCount() == 3);
+    CHECK(table->columnTitle(0) == "数量");
+    CHECK(table->columnTitle(1) == "单价");
+    CHECK(table->valueAt(1, 0).text() == "旧");
+    CHECK(table->valueAt(2, 0).number() == 3.0);
+
+    // Said once, with what became of the header rows; then the note is gone.
+    CHECK(f.observer.messageCount == 1);
+    CHECK(f.observer.lastMessage.contains(QString::fromUtf8("固定一行标题行")));
+    CHECK(f.observer.lastMessage.contains(QString::fromUtf8("1 行标题行已改为数据行")));
+    CHECK_FALSE(f.observer.lastMessage.contains(QString::fromUtf8("补上了一行空标题行")));
+
+    DocumentSession again;
+    SessionObserver observer;
+    observer.attach(again);
+    REQUIRE(again.open(file.string()));
+    CHECK(observer.messageCount == 0);
 }
 
 TEST_CASE("Script modules load, break and heal formulas", "[app][session][scripts]")
@@ -711,7 +766,7 @@ TEST_CASE("Script modules load, break and heal formulas", "[app][session][script
     CHECK(f.observer.messageCount == 0);
 
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 0, 0), core::CellValue::number(21))));
-    REQUIRE(f.execute(columnFormula(t, 1, "twice(A1)")));
+    REQUIRE(f.execute(columnFormula(t, 1, "twice(A0)")));
     CHECK(isNumber(f.value(t, 1, 1), 42)); // every data row of column B; the header row is not one
 
     // A module that does not compile is reported once and its caller turns #NAME!.
@@ -743,7 +798,7 @@ TEST_CASE("Query tables aggregate through the SQL engine", "[app][session][sql]"
     AddTableTestCommand* addTablePtr = addTable.get();
     REQUIRE(f.execute(std::move(addTable)));
     core::Table& other = *f.session.model().tableById(addTablePtr->tableId());
-    REQUIRE(f.execute(columnFormula(other, 0, "汇总::A2")));
+    REQUIRE(f.execute(columnFormula(other, 0, "汇总::A1"))); // row 0 of a query table is its header row
     CHECK(isNumber(f.value(other, 1, 0), 60));
 
     // Editing a source cell refreshes the query table and its reader.
@@ -758,7 +813,7 @@ TEST_CASE("Query tables aggregate through the SQL engine", "[app][session][sql]"
     // A reader inside the table the statement reads can never settle: the
     // moment it joins the graph the whole loop is marked and the query table
     // shows #SQL_CYCLE!, while its reader holds the cycle error.
-    REQUIRE(f.execute(columnFormula(t, 1, "汇总::A2")));
+    REQUIRE(f.execute(columnFormula(t, 1, "汇总::A1")));
     CHECK(query->lastError == "#SQL_CYCLE!");
     CHECK(query->result.empty());
     CHECK(isError(f.value(t, 1, 1), core::ErrorCode::Cycle));
@@ -774,7 +829,7 @@ TEST_CASE("Deferred recalculation runs in slices", "[app][session][recalc][slice
     REQUIRE(f.execute(std::make_unique<EditValueCommand>(f.key(t, 1, 0), core::CellValue::number(4))));
     REQUIRE(f.session.saveAs(f.dir.file("切片.ousia").string()));
 
-    REQUIRE(f.execute(columnFormula(t, 1, "A1 + A2")));
+    REQUIRE(f.execute(columnFormula(t, 1, "A0 + A1")));
     CHECK(f.value(t, 2, 1).isEmpty()); // a zero budget defers every node
     CHECK(f.session.isRecalculating());
     CHECK(f.observer.recalculationChangedCount == 1);

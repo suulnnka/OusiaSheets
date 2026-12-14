@@ -11,7 +11,7 @@
 
 ```sql
 PRAGMA application_id = 0x4F534854; -- ASCII 'OSHT' (OusiaSheets)
-PRAGMA user_version   = 1;          -- 当前 Schema 主版本号
+PRAGMA user_version   = 3;          -- 当前 Schema 主版本号（3 = 固定的标题行）
 PRAGMA encoding       = 'UTF-8';
 PRAGMA page_size      = 4096;
 ```
@@ -47,6 +47,11 @@ PRAGMA busy_timeout       = 3000;    -- 3 秒锁等待，避免偶发外部只�
    - 空白且无自定义样式的单元格**不落库**；清空单元格内容与样式后直接 `DELETE` 该行记录，极大节省磁盘空间与加载时间。
 4. **样式与格式内容寻址去重（Content-Addressed Deduplication）**：
    - `cell_styles` 与 `cell_formats` 基于规范化字段计算 `hash`（BLAKE3 / SHA-256）去重存储；一万个相同格式的货币单元格仅共享同一条 `style_id` 与 `format_id`。
+5. **固定的标题行，与数据分开存放（Version 3）**：
+   - 每张表格有且只有一行标题行：`table_rows` 里 `order_key` 最小的那一行，也就是第 0 行；没有标题列。
+   - 标题行的单元格**不在 `cells` 里**，而是每列一格存在 `header_cells`（主键 `(table_id, col_id)`），带自己的样式与格式。`cells` 里只有数据行（含表尾行）的单元格。
+   - 行号就是行的位置：标题行是 `0`，数据行从 `1` 开始。列公式只计算数据行，既不读作数据、也不改写标题行；标题行的文本是这一列的列名（公式与 SQL 列名都用它）。
+   - 标题行不能删除、隐藏或移动；`order_key` 的间隙向最小键以下延续，所以补一行标题行不需要重排其余的行。
 
 ---
 
@@ -88,11 +93,8 @@ erDiagram
 
     tables {
         INTEGER object_id PK,FK
-        INTEGER header_rows
-        INTEGER header_cols
         INTEGER footer_rows
         INTEGER freeze_header_rows
-        INTEGER freeze_header_cols
         INTEGER show_title
         INTEGER alternating_rows
         REAL default_row_height
@@ -138,6 +140,16 @@ erDiagram
         INTEGER style_id FK
         INTEGER format_id FK
         TEXT control_json
+    }
+
+    header_cells {
+        INTEGER table_id PK,FK
+        INTEGER col_id PK,FK
+        INTEGER value_type
+        REAL num_value
+        TEXT raw_text
+        INTEGER style_id FK
+        INTEGER format_id FK
     }
 
     merged_ranges {
@@ -214,16 +226,18 @@ erDiagram
     tables ||--o{ table_rows : has
     tables ||--o{ table_cols : has
     tables ||--o{ cells : stores
+    tables ||--o{ header_cells : titles
     tables ||--o{ merged_ranges : defines
     table_rows ||--o{ cells : locates
     table_cols ||--o{ cells : locates
+    table_cols ||--o| header_cells : names
     cell_styles ||--o{ cells : styles
     cell_formats ||--o{ cells : formats
 ```
 
 ---
 
-## 4. 完整 SQLite Schema DDL（Version 1）
+## 4. 完整 SQLite Schema DDL（Version 3）
 
 ```sql
 -- ============================================================================
@@ -306,13 +320,11 @@ CREATE TABLE cell_formats (
 -- ============================================================================
 -- 5. 表格扩展属性与行列维度
 -- ============================================================================
+-- 标题行固定为第 0 行（单元格在 header_cells 中），这里只有表尾行数
 CREATE TABLE tables (
     object_id          INTEGER PRIMARY KEY REFERENCES canvas_objects(id) ON DELETE CASCADE,
-    header_rows        INTEGER NOT NULL DEFAULT 1 CHECK (header_rows BETWEEN 0 AND 5),
-    header_cols        INTEGER NOT NULL DEFAULT 1 CHECK (header_cols BETWEEN 0 AND 5),
     footer_rows        INTEGER NOT NULL DEFAULT 0 CHECK (footer_rows BETWEEN 0 AND 5),
     freeze_header_rows INTEGER NOT NULL DEFAULT 0,
-    freeze_header_cols INTEGER NOT NULL DEFAULT 0,
     show_title         INTEGER NOT NULL DEFAULT 1,
     alternating_rows   INTEGER NOT NULL DEFAULT 1,
     default_row_height REAL    NOT NULL DEFAULT 26.0,
@@ -359,6 +371,7 @@ CREATE INDEX idx_table_cols_formula ON table_cols(table_id) WHERE formula_source
 --   0 = Empty, 1 = Number, 2 = String, 3 = Boolean,
 --   4 = DateTime(ms), 5 = Duration(ms), 6 = Computed(公式列数据行缓存), 7 = Error, 8 = JsonObject/Array
 -- 说明: 单元格本身不持有公式定义；公式列的数据行仅在此表缓存求值结果（cached_* / error_*）及可选样式覆盖
+--       标题行（第 0 行）的单元格不在此表，见下一节的 header_cells
 CREATE TABLE cells (
     table_id        INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
     row_id          INTEGER NOT NULL REFERENCES table_rows(id)    ON DELETE CASCADE,
@@ -381,6 +394,25 @@ CREATE TABLE cells (
     updated_at      INTEGER NOT NULL DEFAULT 0,
 
     PRIMARY KEY (table_id, row_id, col_id)
+) WITHOUT ROWID;
+
+-- ============================================================================
+-- 6a. 标题行（第 0 行）的单元格：每列一格，与数据分表存放；值列与 cells 的字面值相同
+-- ============================================================================
+CREATE TABLE header_cells (
+    table_id      INTEGER NOT NULL REFERENCES tables(object_id) ON DELETE CASCADE,
+    col_id        INTEGER NOT NULL REFERENCES table_cols(id)    ON DELETE CASCADE,
+    value_type    INTEGER NOT NULL DEFAULT 0,   -- 同 cells.value_type，恒为字面值
+    num_value     REAL,
+    raw_text      TEXT,
+    error_code    INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    style_id      INTEGER REFERENCES cell_styles(id)  ON DELETE SET NULL,
+    format_id     INTEGER REFERENCES cell_formats(id) ON DELETE SET NULL,
+    control_json  TEXT,
+    updated_at    INTEGER NOT NULL DEFAULT 0,
+
+    PRIMARY KEY (table_id, col_id)
 ) WITHOUT ROWID;
 
 -- ============================================================================
@@ -513,6 +545,7 @@ SELECT
     co.name                             AS table_name,
     r.order_key                         AS row_order,
     c.order_key                         AS col_order,
+    hc.raw_text                         AS col_title,   -- 该列在标题行里的名字
     ce.value_type,
     COALESCE(ce.cached_text, ce.raw_text, CAST(ce.cached_num AS TEXT), CAST(ce.num_value AS TEXT)) AS display_value,
     c.formula_source                    AS col_formula_source
@@ -521,8 +554,11 @@ JOIN tables t          ON t.object_id = ce.table_id
 JOIN canvas_objects co ON co.id       = t.object_id
 JOIN sheets s          ON s.id        = co.sheet_id
 JOIN table_rows r      ON r.id        = ce.row_id
-JOIN table_cols c      ON c.id        = ce.col_id;
+JOIN table_cols c      ON c.id        = ce.col_id
+LEFT JOIN header_cells hc ON hc.table_id = ce.table_id AND hc.col_id = ce.col_id;
 ```
+
+视图只列出数据行的单元格（`cells` 表里没有标题行）；要看各列的标题，直接查 `header_cells`。```
 
 ---
 
@@ -530,5 +566,23 @@ JOIN table_cols c      ON c.id        = ce.col_id;
 
 - 每次打开文件前先检查 `PRAGMA application_id` 与 `PRAGMA user_version`：
   - 若 `user_version > APP_SUPPORTED_SCHEMA_VERSION`：拒绝以写入模式打开，提示用户升级 OusiaSheets（保护高版本数据不被破坏）。
-  - 若 `user_version < APP_SUPPORTED_SCHEMA_VERSION`：先在同目录备份 `filename.ousia.bak`，随后在单个事务内顺序执行 `migrate_v1_to_v2()`、`migrate_v2_to_v3()` 等迁移步骤，最后更新 `PRAGMA user_version`。
+  - 若 `user_version < APP_SUPPORTED_SCHEMA_VERSION`：先在同目录备份 `filename.ousia.bak`，随后在单个事务内顺序执行下表的迁移步骤，最后更新 `PRAGMA user_version`。任何一步失败都整体回滚，文件保持原样。
 - 每次升级迁移均配套回归测试用例，确保旧版本 `.ousia` 样例文件可无损升级。
+
+当前登记的迁移步骤（`SchemaMigrator::migrationSteps()`）：
+
+| 步骤 | 做了什么 | 留给界面的记录 |
+| --- | --- | --- |
+| `migrate_v0_to_v1` | 没有版本号的旧文件补齐第 1 版的表。 | — |
+| `migrate_v1_to_v2` | 公式从单元格移到列（`table_cols.formula_source` / `formula_ir_json`）。列公式是整列一份，第 1 版的单格公式没有对应物：每个单格公式保留最后一次算出的结果，变成静态数值；从未算出结果的变为空。 | `document_meta` 的 `migrated_cell_formulas` = 转成数值的单格公式个数。 |
+| `migrate_v2_to_v3` | 标题带变成固定的标题行，见下。 | 总是写 `document_meta` 的 `migrated_table_header` = `{"addedHeaders": 补了标题行的表数, "convertedRows": 变成数据行的标题行数}`：第 2 版的每张表都有标题列，升级后样子都变了，所以界面每次都提示一次。 |
+
+`migrate_v2_to_v3` 对每张表：
+
+- 原有 `header_rows` 行标题行里，**最后一行**（紧挨数据、写着列名的那一行）成为标题行：它的单元格从 `cells` 移到 `header_cells`，这一行排到表格最前面，成为第 0 行。它上面的其余标题行变成数据行，内容原样保留，排在标题行之后、原数据行之前。
+- 没有 `header_rows`，或者表里一行都没有的，在最前面补一行空的标题行（新行 id 取文档里最大的 id 加一，不会和已有的 id 冲突）。
+- 伸出标题行的合并单元格（标题行与数据行之间的合并）被删除；标题行内部的横向合并、数据行之间的合并保留。
+- 原来的标题列（`header_cols`）变成普通数据列，里面的内容不变。
+- `tables` 删除 `header_rows`、`header_cols`、`freeze_header_cols` 三列。
+
+迁移之后的行号可能与以前不同（标题行是第 0 行，数据行从 1 开始）。列公式在文件里按稳定的 `row_id` 绑定，引用仍然落在原来那一行上；公式的显示文本在打开文档时按新的位置重新生成。

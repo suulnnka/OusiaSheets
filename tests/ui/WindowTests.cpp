@@ -17,6 +17,7 @@
 #include "ui/TableGraphicsItem.h"
 #include "ui/canvas/CanvasArea.h"
 #include "ui/canvas/CanvasScene.h"
+#include "ui/canvas/CanvasView.h"
 #include "ui/canvas/FormulaPopupEditor.h"
 
 #include <QApplication>
@@ -27,6 +28,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QTabWidget>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QTest>
 #include <QToolButton>
@@ -328,7 +330,7 @@ TEST_CASE("Typing on the canvas reaches the document, the summary bar and the un
     w.process();
     QLabel* status = w.window->findChild<QLabel*>("selectionLabel");
     REQUIRE(status != nullptr);
-    CHECK(status->text() == QString::fromUtf8("选区: B2:B3"));
+    CHECK(status->text() == QString::fromUtf8("选区: B1:B2"));
     QToolButton* sum = w.window->findChild<QToolButton*>("sumFigure");
     REQUIRE(sum != nullptr);
     CHECK(sum->text() == QString::fromUtf8("求和: 2550"));
@@ -354,11 +356,11 @@ TEST_CASE("A formula typed into a data cell becomes the formula of its column", 
     w.type("=");
     w.process();
     CHECK(w.window->canvas().isEditing());
-    w.type("SUM(B2:B3) * 2");
+    w.type("SUM(B1:B2) * 2");
     w.key(Qt::Key_Return);
     w.process();
     const Table& grid = *w.session.model().tableById(table);
-    CHECK(grid.cols[2].formulaSource == "SUM(B2:B3) * 2");
+    CHECK(grid.cols[2].formulaSource == "SUM(B1:B2) * 2");
     // Every data row of the column shows what the formula computes.
     CHECK(w.textAt(table, 3, 2) == "10");
     CHECK(w.textAt(table, 1, 2) == "10");
@@ -480,8 +482,10 @@ TEST_CASE("A right click selects what is under the cursor and asks for its menu"
     w.rightClick(w.view->mapFromScene(boxItem->mapToScene(boxItem->boundingRect().center())));
     CHECK(w.window->canvas().selection().objects == std::vector<EntityId>{box});
     CHECK_FALSE(w.window->canvas().selection().isCellSelection());
-    // The title of a table: the table as a whole.
-    w.rightClick(w.chromePoint(table, QPointF(40.0, -(item->chrome().titleHeight + item->chrome().axisHeight) / 2.0)));
+    // The name of a table: the table as a whole.
+    const ousia::ui::TableGraphicsItem::Chrome& chrome = item->chrome();
+    w.rightClick(w.chromePoint(table,
+        QPointF(40.0, -(chrome.titleHeight + chrome.gap + chrome.axisHeight) + chrome.titleHeight / 2.0)));
     CHECK(w.window->canvas().selection().objects == std::vector<EntityId>{table});
     CHECK(requested.count() == 6);
 }
@@ -523,21 +527,140 @@ TEST_CASE("The table menu hides, converts and sorts the selected rows and column
     CHECK_FALSE(w.session.model().tableById(table)->isRowHidden(1));
     CHECK_FALSE(w.window->action("showRows")->isEnabled());
 
-    SelectionState top;
-    top.activeTable = table;
-    top.cells = CellRange{1, 0, 1, 2};
-    top.currentRow = 1;
-    top.currentCol = 0;
-    w.window->canvas().setSelection(top);
-    w.trigger("toHeaderRows");
-    CHECK(w.session.model().tableById(table)->options.headerRows == 2);
-    w.trigger("toBodyRows");
-    CHECK(w.session.model().tableById(table)->options.headerRows == 1);
-
     w.trigger("insertRowsBelow");
     CHECK(w.session.model().tableById(table)->rowCount() == 7);
     w.trigger("deleteRows");
     CHECK(w.session.model().tableById(table)->rowCount() == 6);
+}
+
+// ---- the tabs of the rows and columns ----------------------------------------------------------
+
+TEST_CASE("The row and column tabs follow the pointer", "[ui][window][tabs]")
+{
+    Window w;
+    w.buildDemo();
+    const EntityId table = w.starterId();
+    ousia::ui::TableGraphicsItem* item = w.scene()->tableItem(table);
+    REQUIRE(item != nullptr);
+    // The second table of the demo: the one with the cell controls.
+    EntityId other = kInvalidId;
+    for (const Table* candidate : w.objects<Table>()) {
+        if (candidate->id() != table) {
+            other = candidate->id();
+        }
+    }
+    REQUIRE(other != kInvalidId);
+    ousia::ui::TableGraphicsItem* otherItem = w.scene()->tableItem(other);
+    REQUIRE(otherItem != nullptr);
+
+    // The pointer moves with no button held. QTest::mouseMove only moves the
+    // cursor then, which the offscreen platform does not report back: the move
+    // event is sent the way the window system would.
+    const auto hover = [&](const QPoint& point) {
+        QMouseEvent move(QEvent::MouseMove, QPointF(point), w.view->viewport()->mapToGlobal(point), Qt::NoButton,
+            Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(w.view->viewport(), &move);
+        w.process();
+    };
+    const QPoint emptyCanvas(12, 12);
+    // The demo scrolled the canvas while it was built: back to the origin,
+    // so that the screenshots show the first table whole.
+    const auto home = [&] {
+        w.view->horizontalScrollBar()->setValue(w.view->horizontalScrollBar()->minimum());
+        w.view->verticalScrollBar()->setValue(w.view->verticalScrollBar()->minimum());
+        w.process();
+    };
+    home();
+
+    // No pointer over a table: neither shows its tabs.
+    hover(emptyCanvas);
+    CHECK_FALSE(item->showsTabs());
+    CHECK_FALSE(otherItem->showsTabs());
+    w.shot("tabs-idle");
+
+    // Over a cell: the tabs of that table show, detached from it.
+    hover(w.cellPoint(table, 2, 1));
+    CHECK(item->isHovered());
+    CHECK(item->showsTabs());
+    CHECK_FALSE(otherItem->showsTabs());
+    CHECK(item->boundingRect().contains(item->columnStripRect(0)));
+    CHECK(item->boundingRect().contains(item->rowStripRect(1)));
+    w.shot("tabs-hover");
+
+    // The name and the gap around the table belong to it.
+    hover(w.chromePoint(table, QPointF(60.0, -44.0)));
+    CHECK(item->showsTabs());
+    hover(w.chromePoint(table, QPointF(3.0, 3.0)));
+    CHECK(item->showsTabs());
+
+    // Another table: the tabs go with the pointer.
+    hover(w.cellPoint(other, 1, 1));
+    CHECK_FALSE(item->showsTabs());
+    CHECK(otherItem->showsTabs());
+    w.shot("tabs-hover-other");
+
+    // The empty canvas: no tabs anywhere.
+    hover(emptyCanvas);
+    CHECK_FALSE(item->showsTabs());
+    CHECK_FALSE(otherItem->showsTabs());
+
+    // A click selects a cell and makes the table active; its tabs stay as
+    // long as the pointer does, then go — the selection stays.
+    hover(w.cellPoint(table, 2, 1));
+    w.clickCell(table, 2, 1);
+    CHECK(item->isActive());
+    CHECK(item->showsTabs());
+    w.shot("tabs-active");
+    const auto selection = w.window->canvas().selection();
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(w.view->viewport(), &leave);
+    w.process();
+    CHECK(item->isActive());
+    CHECK_FALSE(item->showsTabs());
+    CHECK(w.window->canvas().selection().cells == selection.cells);
+    w.shot("tabs-active-left");
+
+    // Back over the table: they come again, whether it is active or not.
+    hover(w.cellPoint(table, 3, 2));
+    CHECK(item->showsTabs());
+    // A click on the empty canvas leaves no table active.
+    QTest::mouseClick(w.view->viewport(), Qt::LeftButton, Qt::NoModifier, emptyCanvas);
+    w.process();
+    CHECK_FALSE(item->isActive());
+    hover(w.cellPoint(table, 1, 0));
+    CHECK_FALSE(item->isActive());
+    CHECK(item->showsTabs());
+    w.shot("tabs-inactive-hover");
+
+    // The scene moves under a pointer that stays where it is: the tabs follow
+    // what comes under the pointer. Zooming out, anchored at the centre of
+    // the viewport, moves the first table away from where the pointer is.
+    const QPoint pointer = w.cellPoint(table, 1, 0);
+    const auto zoom = [&](int percent) {
+        qobject_cast<ousia::ui::CanvasView*>(w.view)->setZoomPercent(percent);
+        w.process();
+    };
+    const auto pointerOverFrame = [&] {
+        return item->mapRectToScene(item->frameRect()).contains(w.view->mapToScene(pointer));
+    };
+    zoom(50);
+    CHECK_FALSE(pointerOverFrame());
+    CHECK_FALSE(item->showsTabs());
+    zoom(100);
+    // Wherever the table came to lie, the tabs say whether the pointer is on it.
+    CHECK(item->showsTabs() == pointerOverFrame());
+
+    // A pointer that left the canvas hovers nothing, however the scene moves.
+    hover(w.cellPoint(table, 1, 0));
+    CHECK(item->showsTabs());
+    QApplication::sendEvent(w.view->viewport(), &leave);
+    w.process();
+    zoom(50);
+    zoom(100);
+    CHECK_FALSE(item->showsTabs());
+    // Back on the canvas, they come again.
+    hover(w.cellPoint(table, 1, 0));
+    CHECK(item->showsTabs());
 }
 
 // ---- tool pages, the inspector, files -----------------------------------------------------------

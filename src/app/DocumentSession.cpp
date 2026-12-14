@@ -129,6 +129,10 @@ void DocumentSession::finishDocumentLoad()
     // The DocumentReloaded event of the load must never reach persist().
     sliceEvents_.clear();
     formulas_->rebuildAll();
+    // The text of a column formula names rows by their number, and an older
+    // file counts them differently: the text is written again from the stored
+    // references, whatever file it was.
+    formulas_->refreshSources();
     const std::vector<std::string> errors = formulas_->loadCustomFunctions();
     if (!errors.empty()) {
         scriptErrors(errors);
@@ -146,23 +150,55 @@ void DocumentSession::finishDocumentLoad()
     reportConvertedFormulas();
 }
 
-// A file of version 1 held its formulas in single cells. Opening it turned
-// them into the values they last computed (doc 03 section 9); the note the
-// migration left is shown once and dropped.
+// Opening a file of an older format tells the user once what the migration
+// did (doc 03 section 9); the notes the migrations left are shown and dropped.
+// A file of version 1 held its formulas in single cells: they became the
+// values they last computed. A file of version 2 had header bands of any size
+// and header columns: every table got its one fixed header row.
 void DocumentSession::reportConvertedFormulas()
 {
-    static constexpr const char* kNote = "migrated_cell_formulas";
-    const std::string count = model_.meta(kNote);
-    if (count.empty()) {
+    static constexpr const char* kFormulas = "migrated_cell_formulas";
+    static constexpr const char* kHeader = "migrated_table_header";
+    const std::string formulas = model_.meta(kFormulas);
+    const std::string header = model_.meta(kHeader);
+    if (formulas.empty() && header.empty()) {
         return;
     }
+
+    std::string message;
+    if (!formulas.empty()) {
+        message = "文稿已从旧版格式升级：原来的 " + formulas + " 个单格公式已转换为静态数值，不再自动计算；需要计算的列请设置列公式。";
+    }
+    if (!header.empty()) {
+        // What the v2 -> v3 migration noted: tables that received a header
+        // row, and header rows that became data rows.
+        std::int64_t added = 0;
+        std::int64_t converted = 0;
+        if (const auto noted = core::Json::parse(header); noted.has_value() && noted->isObject()) {
+            added = (*noted)["addedHeaders"].toInt();
+            converted = (*noted)["convertedRows"].toInt();
+        }
+        if (!message.empty()) {
+            message += "\n";
+        }
+        message += "文稿已从旧版格式升级：每张表格现在固定一行标题行（第 0 行），不再有标题列，数据行从 1 开始编号。";
+        if (converted > 0) {
+            message += "原来多出的 " + std::to_string(converted) + " 行标题行已改为数据行。";
+        }
+        if (added > 0) {
+            message += std::to_string(added) + " 张没有标题行的表格补上了一行空标题行。";
+        }
+    }
+
     std::vector<core::DocumentChangeEvent> events;
     sink_ = &events;
-    model_.setMeta(kNote, "");
+    model_.setMeta(kFormulas, "");
+    model_.setMeta(kHeader, "");
     sink_ = &sliceEvents_;
     static_cast<void>(persistAndAnnounce(events));
-    emit messageRaised(QString::fromStdString(
-        "文稿已从旧版格式升级：原来的 " + count + " 个单格公式已转换为静态数值，不再自动计算；需要计算的列请设置列公式。"));
+    if (!message.empty()) {
+        emit messageRaised(QString::fromStdString(message));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

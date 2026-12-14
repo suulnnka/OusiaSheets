@@ -203,7 +203,7 @@ bool isRepresentableInt64(double value)
     return value >= -9223372036854775808.0 && value < 9223372036854775808.0;
 }
 
-// SQL-visible columns of a grid: the text of the last header row, the column
+// SQL-visible columns of a grid: the text of the header row, the column
 // letter for empty headers, numeric suffixes for duplicates, and the hidden
 // helper names reserved so header text can never shadow them.
 std::vector<OusiaVTabColumn> buildColumns(const core::Grid& grid)
@@ -219,7 +219,7 @@ std::vector<OusiaVTabColumn> buildColumns(const core::Grid& grid)
     for (int c = 0; c < grid.colCount(); ++c) {
         std::string name;
         if (hasHeader) {
-            const core::CellValue& header = grid.valueAt(grid.headerRows() - 1, c);
+            const core::CellValue& header = grid.valueAt(0, c);
             if (!header.isEmpty()) {
                 name = header.type() == core::CellValueType::String ? header.text() : header.toPlainString();
             }

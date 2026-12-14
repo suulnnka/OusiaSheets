@@ -499,7 +499,8 @@ Table& DocumentModel::addTable(EntityId sheetId, std::string name, double x, dou
 {
     auto table = std::make_unique<Table>(kInvalidId, sheetId, std::move(name));
     table->setBounds(Rect{x, y, 0.0, 0.0});
-    rowCount = std::clamp(rowCount, 1, 1000000);
+    // The rows counted include the header row, which every table has.
+    rowCount = std::clamp(rowCount, Table::kHeaderRow + 1, 1000000);
     colCount = std::clamp(colCount, 1, 16384);
     for (int c = 0; c < colCount; ++c) {
         table->appendColumn(allocId(), static_cast<std::int64_t>(c) * Table::kOrderKeyStep, table->options.defaultColWidth);
@@ -719,7 +720,8 @@ void DocumentModel::removeRows(EntityId tableId, int pos, int count)
     if (table == nullptr || count <= 0) {
         return;
     }
-    pos = std::clamp(pos, 0, table->rowCount());
+    // The header row (row 0) is never removed.
+    pos = std::clamp(pos, Table::kHeaderRow + 1, table->rowCount());
     count = std::clamp(count, 0, table->rowCount() - pos);
     if (count == 0) {
         return;
@@ -840,7 +842,8 @@ void DocumentModel::setColumnWidth(EntityId tableId, int colPos, double width)
 void DocumentModel::setRowHidden(EntityId tableId, int rowPos, bool hidden)
 {
     Table* table = tableById(tableId);
-    if (table == nullptr || rowPos < 0 || rowPos >= table->rowCount()) {
+    // The header row is always shown.
+    if (table == nullptr || rowPos <= Table::kHeaderRow || rowPos >= table->rowCount()) {
         return;
     }
     table->rows[static_cast<std::size_t>(rowPos)].hidden = hidden;
@@ -862,7 +865,8 @@ void DocumentModel::setColumnHidden(EntityId tableId, int colPos, bool hidden)
 void DocumentModel::setRowFilteredOut(EntityId tableId, int rowPos, bool filteredOut)
 {
     Table* table = tableById(tableId);
-    if (table == nullptr || rowPos < 0 || rowPos >= table->rowCount()) {
+    // The header row is never filtered out.
+    if (table == nullptr || rowPos <= Table::kHeaderRow || rowPos >= table->rowCount()) {
         return;
     }
     table->rows[static_cast<std::size_t>(rowPos)].filteredOut = filteredOut;
@@ -896,8 +900,6 @@ void DocumentModel::setTableOptions(EntityId tableId, const Table::Options& opti
         return;
     }
     Table::Options clamped = options;
-    clamped.headerRows = std::clamp(clamped.headerRows, 0, Table::kMaxHeaderRows);
-    clamped.headerCols = std::clamp(clamped.headerCols, 0, Table::kMaxHeaderCols);
     clamped.footerRows = std::clamp(clamped.footerRows, 0, Table::kMaxFooterRows);
     clamped.defaultRowHeight = std::max(1.0, clamped.defaultRowHeight);
     clamped.defaultColWidth = std::max(1.0, clamped.defaultColWidth);
@@ -1022,8 +1024,7 @@ bool DocumentModel::mergeCells(EntityId tableId, int startRow, int startCol, int
         return false;
     }
     // Header and footer bands are structural: never merge across them.
-    if (crossesBand(startRow, endRow, table->headerRows(), table->footerRows(), table->rowCount())
-        || crossesBand(startCol, endCol, table->headerCols(), 0, table->colCount())) {
+    if (crossesBand(startRow, endRow, table->headerRows(), table->footerRows(), table->rowCount())) {
         return false;
     }
 

@@ -29,11 +29,6 @@ constexpr double kColumnPadding = 24.0;
 constexpr int kMaxImportRows = 1000000;
 constexpr int kMaxImportCols = 16384;
 
-int clampBand(int band, int limit)
-{
-    return std::clamp(band, 0, limit);
-}
-
 // Digit strings with a leading zero are codes (postal codes, part numbers),
 // not numbers: imports keep them as text instead of losing the zeros.
 bool looksLikeLeadingZeroCode(const std::string_view text)
@@ -61,12 +56,18 @@ double estimatedTextWidth(std::string_view text)
 }
 
 core::Status attachImportedTable(core::DocumentModel& model, core::EntityId sheetId, const std::string& name,
-    int headerRows, int headerCols, std::vector<std::vector<ImportedCell>> cells, core::Table*& outTable)
+    bool hasHeader, std::vector<std::vector<ImportedCell>> cells, core::Table*& outTable)
 {
     outTable = nullptr;
     core::Sheet* sheet = model.sheetById(sheetId);
     if (sheet == nullptr) {
         return core::Status::failure("import", "no such sheet");
+    }
+
+    // Without a header line every imported row is data: an empty header row
+    // goes on top of them.
+    if (!hasHeader) {
+        cells.insert(cells.begin(), std::vector<ImportedCell>{});
     }
 
     // Pad every row to the widest row and keep at least a 1x1 table so that a
@@ -91,12 +92,9 @@ core::Status attachImportedTable(core::DocumentModel& model, core::EntityId shee
         y = std::max(y, object->bounds().bottom() + kImportGap);
     }
 
-    // Bands are set before the table is attached: addTable-style construction
-    // fixes the shape at creation time, and the model uniquifies the name.
+    // Row 0 is the header row, as in every table.
     auto table = std::make_unique<core::Table>(core::kInvalidId, sheetId, name);
     table->setBounds(core::Rect{kImportX, y, 0.0, 0.0});
-    table->options.headerRows = clampBand(headerRows, core::Table::kMaxHeaderRows);
-    table->options.headerCols = clampBand(headerCols, core::Table::kMaxHeaderCols);
 
     for (int c = 0; c < colCountInt; ++c) {
         double widest = 0.0;
@@ -114,7 +112,8 @@ core::Status attachImportedTable(core::DocumentModel& model, core::EntityId shee
     core::Table& attached = model.addObject(std::move(table));
 
     // Cells go through the recorded API so that the rest of the application
-    // sees the import as ordinary edits.
+    // sees the import as ordinary edits. The header row is the column titles:
+    // its cells are text, however they read.
     for (int r = 0; r < rowCount; ++r) {
         for (int c = 0; c < colCountInt; ++c) {
             const ImportedCell& imported = cells[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
@@ -123,7 +122,9 @@ core::Status attachImportedTable(core::DocumentModel& model, core::EntityId shee
             }
             core::CellValue value;
             bool percent = false;
-            if (imported.asJson) {
+            if (r == core::Table::kHeaderRow) {
+                value = core::CellValue::text(imported.text);
+            } else if (imported.asJson) {
                 value = core::CellValue::json(imported.text);
             } else if (looksLikeLeadingZeroCode(imported.text)) {
                 value = core::CellValue::text(imported.text);

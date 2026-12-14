@@ -16,6 +16,8 @@
 //   ousia-cli eval       <file.ousia> "<expression>"
 //
 // A value is read like text typed into a cell (number, date, boolean, text).
+// A cell is named by its column letter and its row number: the header row of
+// a table is row 0, its data rows are counted from 1.
 // A formula is a property of a column (doc 04 section 2.1): "formula" gives
 // one to a column, named by its letter or its header title, and it is computed
 // for every data row of that column.
@@ -70,7 +72,7 @@ int usage()
                  "  info   <file.ousia>                    sheets, tables and cell counts\n"
                  "  tables <file.ousia>                    list tables, query tables and formula columns\n"
                  "  recalc <file.ousia>                    recompute every formula column and query table\n"
-                 "  set    <file.ousia> <table> <cell> <value> [...]   cell like B3; a value, never a formula\n"
+                 "  set    <file.ousia> <table> <cell> <value> [...]   cell like B3 (row 0 is the header row); a value, never a formula\n"
                  "  formula <file.ousia> <table> <column> \"=...\"       the formula of a column (B, or its title),\n"
                  "                                                 computed for every data row of that column\n"
                  "  formula <file.ousia> <table> <column> --clear       turn the column back into a data column\n"
@@ -258,7 +260,9 @@ core::Grid* gridOf(core::DocumentModel& model, const Options& options)
     return nullptr;
 }
 
-// "B3" -> { row 2, column 1 }.
+// "B3" -> { row 3, column 2 }. A row's number is its position in the table:
+// the header row is 0 ("B0" names a column's title), the data rows are
+// counted from 1.
 std::optional<std::pair<int, int>> parseAddress(std::string_view text)
 {
     int column = 0;
@@ -270,10 +274,10 @@ std::optional<std::pair<int, int>> parseAddress(std::string_view text)
     for (; i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])); ++i) {
         row = row * 10 + (text[i] - '0');
     }
-    if (i != text.size() || column == 0 || row == 0) {
+    if (i != text.size() || column == 0) {
         return std::nullopt;
     }
-    return std::pair<int, int>{row - 1, column - 1};
+    return std::pair<int, int>{row, column - 1};
 }
 
 // "D" -> column 3; nullopt for anything that is not a column letter.
@@ -462,8 +466,8 @@ int cmdSet(Options options)
 }
 
 // The formula of one column: set, or cleared with --clear. The column is
-// named by its letter (D) or by the title of its last header row (doc 04
-// section 2.2); the formula is computed for every data row of the column.
+// named by its letter (D) or by its header title (doc 04 section 2.2); the
+// formula is computed for every data row of the column.
 int cmdFormula(Options options)
 {
     if (options.positional.size() < 3 || (!options.clear && options.positional.size() < 4)

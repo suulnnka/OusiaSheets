@@ -44,8 +44,9 @@ struct SavedSqlQuery {
 // Read-only SQL query result table on the canvas (doc 06 section 2.2). Its
 // cells cannot be edited; the SQL engine refreshes the result.
 //
-// As a Grid it exposes one synthetic header row (position 0, the column
-// names) followed by the data rows. Row/column "ids" are the positions + 1.
+// As a Grid it exposes one synthetic header row (row 0, the column names)
+// followed by the data rows, numbered from 1. Row/column "ids" are the
+// positions + 1.
 class QueryTable : public CanvasObject, public Grid {
 public:
     QueryTable(EntityId id, EntityId sheetId, std::string name);
@@ -72,7 +73,6 @@ public:
         return colPos >= 0 && colPos < colCount() ? static_cast<EntityId>(colPos + 1) : kInvalidId;
     }
     int headerRows() const override { return 1; }
-    int headerCols() const override { return 0; }
     int footerRows() const override { return 0; }
     bool isRowHidden(int) const override { return false; }
     bool isColHidden(int colPos) const override;

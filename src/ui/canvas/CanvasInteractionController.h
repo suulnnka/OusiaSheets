@@ -72,6 +72,8 @@ public:
     // A right click selects what is under the cursor, as a left click on
     // something not selected yet would, and asks for the menu of that.
     void onContextMenu(QContextMenuEvent* event);
+    // The pointer left the canvas: no table is under it any more.
+    void onLeave();
     // Consumes the key when it belongs to the canvas.
     bool onKeyDown(QKeyEvent* event);
 
@@ -178,6 +180,17 @@ private:
         TableGraphicsItem::Hit hit;
         QPointF scenePos;
     };
+
+    // ---- hover --------------------------------------------------------------------------
+    // The table whose frame holds *viewportPos* shows its tabs, and only that
+    // table does (the tabs of the row and column numbers come with the
+    // pointer, doc 01 section 4.2).
+    void updateHover(const QPointF& viewportPos);
+    void setHoveredTable(TableGraphicsItem* target);
+    // A mouse event of the viewport puts the pointer on the canvas, a Leave
+    // takes it off: a scroll or zoom only moves the scene under a pointer
+    // that is there.
+    bool pointerInside_ = false;
 
     // ---- helpers ------------------------------------------------------------------------
     Pick pickAt(const QPointF& viewportPos) const;

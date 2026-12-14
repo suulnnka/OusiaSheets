@@ -17,12 +17,15 @@ struct ImportedCell {
 };
 
 // Attaches a new table holding *cells* (a full rectangle, outer vector = rows).
-// The table gets *headerRows* / *headerCols* bands, is placed below the
-// existing objects of the sheet (x = 120) and every column width is fitted to
-// its content. Cells are interpreted like typed input; percent input receives
-// the default percent format. Events are recorded through the model.
+// Every table has one header row, row 0: with *hasHeader* the first row of
+// *cells* is it — the column titles, stored as text — and without it an empty
+// header row goes on top and every imported row is a data row. The table is
+// placed below the existing objects of the sheet (x = 120) and every column
+// width is fitted to its content. Cells are interpreted like typed input;
+// percent input receives the default percent format. Events are recorded
+// through the model.
 core::Status attachImportedTable(core::DocumentModel& model, core::EntityId sheetId, const std::string& name,
-    int headerRows, int headerCols, std::vector<std::vector<ImportedCell>> cells, core::Table*& outTable);
+    bool hasHeader, std::vector<std::vector<ImportedCell>> cells, core::Table*& outTable);
 
 // Rough pixel width of *text* at 12 pt (ASCII ~ 7 px, full-width ~ 13 px),
 // without padding.

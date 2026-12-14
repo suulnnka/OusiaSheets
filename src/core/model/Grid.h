@@ -13,7 +13,8 @@ namespace ousia::core {
 //
 // Coordinates come in two flavours:
 //   * positions (rowPos / colPos): 0-based visual index, rows top to bottom,
-//     columns left to right;
+//     columns left to right. A row's position is also its number: the header
+//     row is row 0 and the data rows are counted from 1;
 //   * ids: stable identities. Tables use the stored row/column ids; query
 //     tables have no stored ids and use the position + 1 as a pseudo id.
 class Grid {
@@ -33,9 +34,9 @@ public:
     virtual EntityId rowIdAt(int rowPos) const = 0;
     virtual EntityId colIdAt(int colPos) const = 0;
 
-    // Header/footer counts already clamped to the current size.
+    // Header/footer counts already clamped to the current size: one header
+    // row at the top (position 0) or none, and the footer rows at the bottom.
     virtual int headerRows() const = 0;
-    virtual int headerCols() const = 0;
     virtual int footerRows() const = 0;
     virtual bool isRowHidden(int rowPos) const = 0;
     virtual bool isColHidden(int colPos) const = 0;
@@ -47,7 +48,7 @@ public:
     virtual const CellValue& valueAt(int rowPos, int colPos) const = 0;
     // Content-pool format id of the cell, 0 for automatic.
     virtual std::int32_t formatIdAt(int rowPos, int colPos) const = 0;
-    // Column whose last header row reads *title*, or kInvalidId.
+    // Column whose header row reads *title*, or kInvalidId.
     virtual EntityId columnByTitle(std::string_view title) const = 0;
 
     // First / one-past-last body row (the rows between header and footer).

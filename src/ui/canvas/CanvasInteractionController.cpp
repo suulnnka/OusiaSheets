@@ -22,6 +22,7 @@
 #include "ui/Theme.h"
 
 #include <QContextMenuEvent>
+#include <QCursor>
 #include <QFontMetrics>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -36,6 +37,8 @@
 #include <unordered_map>
 
 namespace ousia::ui {
+
+using State = CanvasInteractionController::State;
 
 namespace {
 
@@ -79,6 +82,23 @@ int positiveMod(int value, int modulus)
 bool contains(const std::vector<core::EntityId>& ids, core::EntityId id)
 {
     return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+// Whether a press grabbed something and has not let go of it yet. The table
+// under the pointer keeps its tabs meanwhile: a drag that leaves the table
+// must not pull them away from what is being dragged.
+bool isDragging(State state)
+{
+    switch (state) {
+    case State::Idle:
+    case State::EditingText:
+    case State::EditingFormula:
+    case State::PickingFormulaRef:
+    case State::Panning:
+        return false;
+    default:
+        return true;
+    }
 }
 
 } // namespace
@@ -201,6 +221,48 @@ void CanvasInteractionController::emitSelection()
 {
     refreshScene();
     emit selectionChanged(selection_);
+}
+
+// ---- hover -------------------------------------------------------------------------------
+// The tabs with the column letters and row numbers are part of the table they
+// name, detached from it, and show while the pointer is over the table (doc 01
+// section 4.2) — over its cells as much as over the band the tabs occupy.
+
+void CanvasInteractionController::setHoveredTable(TableGraphicsItem* target)
+{
+    if (CanvasScene* current = scene()) {
+        for (QGraphicsItem* item : current->documentItems()) {
+            if (auto* table = dynamic_cast<TableGraphicsItem*>(item)) {
+                table->setHovered(table == target);
+            }
+        }
+    }
+}
+
+void CanvasInteractionController::updateHover(const QPointF& viewportPos)
+{
+    TableGraphicsItem* target = nullptr;
+    if (CanvasScene* current = scene()) {
+        const QPointF scenePos = view_.mapToScene(viewportPos.toPoint());
+        // The topmost table whose frame holds the pointer; one that lies under
+        // another object is not hovered.
+        for (QGraphicsItem* item : current->items(scenePos, Qt::IntersectsItemShape, Qt::DescendingOrder)) {
+            if (auto* table = dynamic_cast<TableGraphicsItem*>(item)) {
+                target = table;
+                break;
+            }
+            if (dynamic_cast<CanvasObjectItem*>(item) != nullptr) {
+                break;
+            }
+        }
+    }
+    setHoveredTable(target);
+}
+
+void CanvasInteractionController::onLeave()
+{
+    pointerInside_ = false;
+    setHoveredTable(nullptr);
 }
 
 void CanvasInteractionController::setCellSelection(int anchorRow, int anchorCol, int row, int col)
@@ -884,6 +946,12 @@ void CanvasInteractionController::commitTextBoxText(const QString& text)
 
 void CanvasInteractionController::repositionEditors()
 {
+    // The scene moved under a pointer that did not: which table it is on
+    // changed all the same. Only while the pointer is on the canvas: a zoom
+    // from the menu, with the pointer elsewhere, hovers nothing.
+    if (!isDragging(state_) && pointerInside_) {
+        updateHover(QPointF(view_.viewport()->mapFromGlobal(QCursor::pos())));
+    }
     const double zoom = view_.transform().m11();
     if (inline_ != nullptr && inline_->isEditing() && editTarget_ == EditTarget::Cell) {
         if (const TableGraphicsItem* item = scene() != nullptr ? scene()->tableItem(editTableId_) : nullptr) {
@@ -1101,6 +1169,10 @@ void CanvasInteractionController::onContextMenu(QContextMenuEvent* event)
     // The menu acts on the selection; what was right-clicked joins it when
     // it was not part of it.
     if (!isEditing()) {
+        // The menu acts on what is under the pointer, tabs included: the
+        // table there shows them first.
+        pointerInside_ = true;
+        updateHover(QPointF(event->pos()));
         const Pick pick = pickAt(QPointF(event->pos()));
         if (pick.table != nullptr) {
             TableGraphicsItem* item = pick.table;
@@ -1170,6 +1242,10 @@ void CanvasInteractionController::onPress(QMouseEvent* event)
     }
 
     const QPointF viewportPos = event->position();
+    // The tabs of the table under the pointer show before anything is picked
+    // from them.
+    pointerInside_ = true;
+    updateHover(viewportPos);
     const Pick pick = pickAt(viewportPos);
 
     if (formula_ != nullptr && formula_->isEditing()) {
@@ -1378,7 +1454,7 @@ void CanvasInteractionController::handleTablePress(const Pick& pick, Qt::Keyboar
     switch (pick.hit.zone) {
     case Zone::MoveHandle:
     case Zone::Title:
-    case Zone::CardMargin:
+    case Zone::Frame:
         state_ = State::MovingTable;
         drag_ = Drag{};
         drag_.tableId = id;
@@ -1569,6 +1645,10 @@ void CanvasInteractionController::handleTablePress(const Pick& pick, Qt::Keyboar
 
 void CanvasInteractionController::onMove(QMouseEvent* event)
 {
+    if (!isDragging(state_)) {
+        pointerInside_ = true;
+        updateHover(event->position());
+    }
     const QPointF scenePos = view_.mapToScene(event->position().toPoint());
     switch (state_) {
     case State::SelectingCells: {
@@ -2156,6 +2236,11 @@ void CanvasInteractionController::onRelease(QMouseEvent* event)
             state_ = State::Idle;
         }
         break;
+    }
+    // The drag is over: the table under the pointer is the hovered one again.
+    if (!isDragging(state_)) {
+        pointerInside_ = true;
+        updateHover(event->position());
     }
 }
 

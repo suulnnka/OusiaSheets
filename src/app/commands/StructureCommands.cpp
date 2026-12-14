@@ -125,7 +125,8 @@ void restoreMergedRanges(CommandContext& ctx, core::EntityId tableId, const std:
 
 InsertRowsCommand::InsertRowsCommand(core::EntityId tableId, int pos, int count)
     : tableId_(tableId)
-    , pos_(pos)
+    // The header row stays on top: a row asked for above it goes right below.
+    , pos_(std::max(pos, core::Table::kHeaderRow + 1))
     , count_(count)
 {
 }
@@ -249,8 +250,9 @@ bool RemoveRowsCommand::execute(CommandContext& ctx, std::string& error)
         }
         count = static_cast<int>(removed_.size());
     }
-    if (count_ <= 0 || pos < 0 || pos + count > table->rowCount()) {
-        error = "无法删除行";
+    if (count_ <= 0 || pos < core::Table::kHeaderRow + 1 || pos + count > table->rowCount()) {
+        // pos 0 is the header row, which is never removed.
+        error = "无法删除行（标题行不能删除）";
         return false;
     }
 
@@ -711,12 +713,20 @@ bool SetRowsHiddenCommand::execute(CommandContext& ctx, std::string& error)
 
     previous_.clear();
     for (const int pos : positions_) {
+        // The header row is always shown, whatever a selection that covers it asks for.
+        if (hidden_ && pos == core::Table::kHeaderRow) {
+            continue;
+        }
         const core::EntityId rowId = table->rowIdAt(pos);
         if (std::any_of(previous_.begin(), previous_.end(),
                 [rowId](const auto& entry) { return entry.first == rowId; })) {
             continue;
         }
         previous_.emplace_back(rowId, table->rows[static_cast<std::size_t>(pos)].hidden);
+    }
+    if (!positions_.empty() && previous_.empty()) {
+        error = "标题行不能隐藏";
+        return false;
     }
     for (const int pos : positions_) {
         ctx.model.setRowHidden(tableId_, pos, hidden_);
@@ -905,6 +915,12 @@ bool ReorderRowsCommand::execute(CommandContext& ctx, std::string& error)
                 return false;
             }
         }
+    }
+
+    // The header row is the first row, whatever the order says.
+    if (!order_.empty() && order_.front() != table->rowIdAt(core::Table::kHeaderRow)) {
+        error = "无法按该顺序排列行（标题行固定在最前）";
+        return false;
     }
 
     previous_ = table->rowIds();

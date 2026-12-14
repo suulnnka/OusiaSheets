@@ -359,10 +359,11 @@ int ousiaGridFilter(sqlite3_vtab_cursor* cursorBase, int idxNum, const char* /*i
 
     if ((idxNum & kIdxSeek) != 0 && argc > 0) {
         const sqlite3_int64 rowid = seekRowid(argv[0]);
-        // rowid is the 1-based visual row number (header row = 1); only body
-        // rows exist in the table, everything else seeks to EOF.
+        // rowid is the row's number — the header row is 0 and the data rows
+        // are counted from 1 — hence the grid position itself; only body rows
+        // exist in the table, everything else seeks to EOF.
         if (rowid >= 1 && rowid <= grid.rowCount()) {
-            const int pos = static_cast<int>(rowid) - 1;
+            const int pos = static_cast<int>(rowid);
             const bool inBody = pos >= bodyStart(vtab) && pos < bodyEnd(vtab)
                 && (!vtab.visibleOnly || rowVisible(vtab, pos));
             cursor->rowPos = inBody ? pos : bodyEnd(vtab);
@@ -402,8 +403,8 @@ int ousiaGridColumn(sqlite3_vtab_cursor* cursorBase, sqlite3_context* ctx, int c
     const int dataCount = static_cast<int>(vtab.columns.size());
 
     if (columnId == dataCount) {
-        // _row_index: 1-based visual row number of the grid (header row = 1).
-        sqlite3_result_int64(ctx, cursor->rowPos + 1);
+        // _row_index: the row's number in the grid (the header row is 0).
+        sqlite3_result_int64(ctx, cursor->rowPos);
         return SQLITE_OK;
     }
     if (columnId > dataCount) {
@@ -426,7 +427,8 @@ int ousiaGridColumn(sqlite3_vtab_cursor* cursorBase, sqlite3_context* ctx, int c
 int ousiaGridRowid(sqlite3_vtab_cursor* cursorBase, sqlite3_int64* pRowid)
 {
     auto* cursor = reinterpret_cast<OusiaGridCursor*>(cursorBase);
-    *pRowid = cursor->rowPos + 1;
+    // The row's number in the grid, which is what a rowid = ? seek takes.
+    *pRowid = cursor->rowPos;
     return SQLITE_OK;
 }
 

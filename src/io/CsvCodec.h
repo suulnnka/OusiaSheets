@@ -13,7 +13,7 @@ namespace ousia::io {
 struct DelimitedFormat {
     // Column separator; 0 auto-detects among comma, semicolon, tab and pipe.
     char separator = 0;
-    // The first line becomes the header row of the table.
+    // The first line becomes the header row (row 0) of the table.
     bool hasHeader = true;
 };
 

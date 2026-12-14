@@ -101,15 +101,14 @@ int localUtcOffsetMinutes(std::int64_t unixMs)
     if (localtime_s(&local, &seconds) != 0) {
         return 0;
     }
-    long offsetSeconds = 0;
-    _get_timezone(&offsetSeconds);
-    // _get_timezone reports the offset for standard time; add DST when it applies.
-    if (local.tm_isdst > 0) {
-        long dstSeconds = 0;
-        _get_dstbias(&dstSeconds);
-        offsetSeconds -= dstSeconds;
+    // The Windows C library has no tm_gmtoff, and MinGW's msvcrt lacks the
+    // _get_timezone getters too: date the broken-down time as if it were UTC
+    // and the difference is the offset.
+    const std::time_t asUtc = _mkgmtime64(&local);
+    if (asUtc == -1) {
+        return 0;
     }
-    return static_cast<int>(-offsetSeconds / 60);
+    return static_cast<int>((asUtc - seconds) / 60);
 #else
     if (localtime_r(&seconds, &local) == nullptr) {
         return 0;

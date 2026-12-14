@@ -70,5 +70,6 @@ target_link_libraries(ousia_ui INTERFACE
     ousia_ui_window ousia::app ousia::io Qt6::Widgets Qt6::Svg Qt6::PrintSupport)
 
 add_executable(ousia main.cpp)
-set_target_properties(ousia PROPERTIES AUTOMOC ON)
+# WIN32_EXECUTABLE keeps a console window from opening behind the GUI on Windows.
+set_target_properties(ousia PROPERTIES AUTOMOC ON WIN32_EXECUTABLE TRUE)
 target_link_libraries(ousia PRIVATE ousia::ui)

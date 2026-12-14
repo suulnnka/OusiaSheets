@@ -14,6 +14,7 @@
 #include <QCommandLineParser>
 #include <QSize>
 #include <QStringList>
+#include <QStyleHints>
 #include <QTimer>
 
 #include <cstdio>
@@ -21,6 +22,13 @@
 int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // The interface is painted for a light palette and has no dark theme yet,
+    // so a dark system colour scheme must not turn its text white.
+    if (QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
+        QApplication::styleHints()->setColorScheme(Qt::ColorScheme::Light);
+    }
+#endif
     QApplication::setApplicationName("OusiaSheets");
     QApplication::setOrganizationName("Ousia");
     QApplication::setApplicationVersion("0.1.0");

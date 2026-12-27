@@ -616,7 +616,7 @@ void ChartRenderer::paint(QPainter* painter, const QRectF& rect, const core::Cha
         };
 
         if (config.showGrid) {
-            painter->setPen(QPen(t.cardBorder, 1.0));
+            painter->setPen(QPen(QColor("#ECEFF4"), 1.0));
             for (double tick : xTicks) {
                 if (tick > xAxisLo + kEpsilon && tick < xAxisHi - kEpsilon) {
                     painter->drawLine(QPointF(xOf(tick), plotTop), QPointF(xOf(tick), plotBottom));
@@ -761,7 +761,7 @@ void ChartRenderer::paint(QPainter* painter, const QRectF& rect, const core::Cha
         };
 
         if (config.showGrid) {
-            painter->setPen(QPen(t.cardBorder, 1.0));
+            painter->setPen(QPen(QColor("#ECEFF4"), 1.0));
             for (double tick : ticks) {
                 if (tick > axisLo + kEpsilon && tick < axisHi - kEpsilon) {
                     painter->drawLine(QPointF(xOf(tick), barPlotTop), QPointF(xOf(tick), barPlotBottom));
@@ -855,7 +855,7 @@ void ChartRenderer::paint(QPainter* painter, const QRectF& rect, const core::Cha
 
     // Grid, baseline and value tick labels.
     if (config.showGrid) {
-        painter->setPen(QPen(t.cardBorder, 1.0));
+        painter->setPen(QPen(QColor("#ECEFF4"), 1.0));
         for (double tick : ticks) {
             if (tick > axisLo + kEpsilon && tick < axisHi - kEpsilon) {
                 painter->drawLine(QPointF(vPlotLeft, yOf(tick)), QPointF(vPlotRight, yOf(tick)));
@@ -874,19 +874,23 @@ void ChartRenderer::paint(QPainter* painter, const QRectF& rect, const core::Cha
     }
 
     if (type == core::Chart::kColumn) {
-        // ---- grouped columns with rounded tops -------------------------------
-        const double groupW = slotW * 0.7;
-        const double barW = std::max(2.0, seriesCount > 0 ? groupW / static_cast<double>(seriesCount) : groupW);
+        // ---- grouped columns with subtle gap and rounded tops ---------------
+        const double groupW = slotW * 0.66;
+        const double barGap = seriesCount > 1 ? 3.0 : 0.0;
+        const double barW = std::max(2.0,
+            seriesCount > 0 ? (groupW - barGap * static_cast<double>(seriesCount - 1)) / static_cast<double>(seriesCount)
+                            : groupW);
+        const double totalGroupW = barW * static_cast<double>(seriesCount) + barGap * static_cast<double>(std::max(0, seriesCount - 1));
         for (int i = 0; i < slotCount; ++i) {
             for (int s = 0; s < seriesCount; ++s) {
                 const double v = seriesValueAt(data.series[static_cast<std::size_t>(s)], i);
                 const double x0 = vPlotLeft + slotW * static_cast<double>(i)
-                    + (slotW - barW * static_cast<double>(seriesCount)) / 2.0 + barW * static_cast<double>(s);
+                    + (slotW - totalGroupW) / 2.0 + (barW + barGap) * static_cast<double>(s);
                 const double yv = yOf(v);
                 const QRectF bar(QPointF(x0, std::min(yv, baseY)), QPointF(x0 + barW, std::max(yv, baseY)));
                 painter->setPen(Qt::NoPen);
                 painter->setBrush(seriesColors.at(s));
-                painter->drawPath(roundedEndBar(bar, std::min(3.0, barW / 2.0), v >= 0.0 ? 0 : 2));
+                painter->drawPath(roundedEndBar(bar, std::min(4.0, barW / 2.0), v >= 0.0 ? 0 : 2));
                 if (config.showDataLabels) {
                     const QString label = axisLabel(v);
                     painter->setFont(labelFont);

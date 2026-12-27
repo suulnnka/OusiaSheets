@@ -102,7 +102,7 @@ SqlWorkbenchView::SqlWorkbenchView(app::DocumentSession& session, QWidget* paren
     s.session = &session;
 
     QPalette pagePalette = palette();
-    pagePalette.setColor(QPalette::Window, theme().chromeFill);
+    pagePalette.setColor(QPalette::Window, QColor("#F6F7F9"));
     setPalette(pagePalette);
     setAutoFillBackground(true);
 
@@ -116,16 +116,17 @@ SqlWorkbenchView::SqlWorkbenchView(app::DocumentSession& session, QWidget* paren
     // ---- left column: schema and saved queries ------------------------------
     auto* left = new QWidget(splitter);
     auto* leftLayout = new QVBoxLayout(left);
-    leftLayout->setContentsMargins(10, 10, 6, 10);
-    leftLayout->setSpacing(6);
+    leftLayout->setContentsMargins(14, 14, 10, 14);
+    leftLayout->setSpacing(8);
     leftLayout->addWidget(sectionHeading("数据结构", left));
     s.schemaTree = new QTreeWidget(left);
     s.schemaTree->setObjectName("schemaTree");
     s.schemaTree->setFont(theme().sans(theme().chromeFontSize + 0.5));
-    s.schemaTree->setHeaderLabel("表格");
+    s.schemaTree->setHeaderLabel("工作表 / 表格 / 列");
     s.schemaTree->setColumnCount(1);
     leftLayout->addWidget(s.schemaTree, 1);
 
+    leftLayout->addSpacing(4);
     leftLayout->addWidget(sectionHeading("已保存的查询", left));
     s.savedQueries = new QListWidget(left);
     s.savedQueries->setObjectName("savedQueries");
@@ -140,24 +141,26 @@ SqlWorkbenchView::SqlWorkbenchView(app::DocumentSession& session, QWidget* paren
     leftLayout->addLayout(queryNameRow);
 
     auto* queryButtons = new QHBoxLayout;
+    queryButtons->setSpacing(6);
     s.querySaveButton = new QPushButton("保存", left);
     s.querySaveButton->setObjectName("querySaveButton");
     s.queryDeleteButton = new QPushButton("删除", left);
     s.queryDeleteButton->setObjectName("queryDeleteButton");
-    queryButtons->addWidget(s.querySaveButton);
+    queryButtons->addWidget(s.querySaveButton, 1);
     queryButtons->addWidget(s.queryDeleteButton);
     leftLayout->addLayout(queryButtons);
 
     // ---- centre column: editor and result ------------------------------------
     auto* centre = new QWidget(splitter);
     auto* centreLayout = new QVBoxLayout(centre);
-    centreLayout->setContentsMargins(6, 10, 6, 10);
-    centreLayout->setSpacing(6);
+    centreLayout->setContentsMargins(10, 14, 14, 14);
+    centreLayout->setSpacing(10);
 
     auto* toolRow = new QHBoxLayout;
-    s.runButton = new QPushButton("运行", centre);
+    toolRow->setSpacing(8);
+    s.runButton = new QPushButton("▶ 运行", centre);
     s.runButton->setObjectName("runButton");
-    s.runButton->setShortcut(QKeySequence("Ctrl+Return"));
+    s.runButton->setToolTip("运行只读 SQL 查询 (Ctrl+Enter)");
     s.createQueryTableButton = new QPushButton("在画布上创建查询表", centre);
     s.createQueryTableButton->setObjectName("createQueryTableButton");
     s.copyAsTableButton = new QPushButton("复制为静态表格", centre);
@@ -166,31 +169,50 @@ SqlWorkbenchView::SqlWorkbenchView(app::DocumentSession& session, QWidget* paren
     toolRow->addWidget(s.createQueryTableButton);
     toolRow->addWidget(s.copyAsTableButton);
     toolRow->addStretch(1);
+    auto* roBadge = new QLabel("只读 SQLite 沙箱", centre);
+    roBadge->setFont(theme().sans(theme().chromeFontSize - 0.5));
+    roBadge->setStyleSheet("color: #6D5CE7; background: #EFEBFD; border-radius: 9px; padding: 2px 9px;");
+    toolRow->addWidget(roBadge);
     centreLayout->addLayout(toolRow);
 
-    s.sqlEditor = new CompletableTextEdit(centre);
+    auto* editorSplitter = new QSplitter(Qt::Vertical, centre);
+    editorSplitter->setChildrenCollapsible(false);
+
+    s.sqlEditor = new CompletableTextEdit(editorSplitter);
     s.sqlEditor->setObjectName("sqlEditor");
     s.sqlEditor->setFont(theme().monospace(theme().baseFontSize));
     s.sqlEditor->setPlaceholderText("SELECT …\nFROM \"工作表::表格\"");
-    centreLayout->addWidget(s.sqlEditor, 1);
     new SqlHighlighter(s.sqlEditor->document());
+    editorSplitter->addWidget(s.sqlEditor);
 
-    s.resultSummary = new QLabel(centre);
+    auto* resultPane = new QWidget(editorSplitter);
+    auto* resultLayout = new QVBoxLayout(resultPane);
+    resultLayout->setContentsMargins(0, 8, 0, 0);
+    resultLayout->setSpacing(6);
+
+    auto* resultHeader = new QHBoxLayout;
+    resultHeader->addWidget(sectionHeading("查询结果", resultPane));
+    s.resultSummary = new QLabel(resultPane);
     s.resultSummary->setFont(theme().sans(theme().chromeFontSize));
     s.resultSummary->setStyleSheet("color: #6B7280;");
-    centreLayout->addWidget(s.resultSummary);
+    resultHeader->addWidget(s.resultSummary, 1);
+    resultLayout->addLayout(resultHeader);
 
-    s.resultView = new QTableWidget(centre);
+    s.resultView = new QTableWidget(resultPane);
     s.resultView->setObjectName("resultView");
     s.resultView->setFont(theme().sans(theme().chromeFontSize + 0.5));
     s.resultView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     s.resultView->setSelectionMode(QAbstractItemView::NoSelection);
+    s.resultView->setAlternatingRowColors(true);
+    s.resultView->setShowGrid(false);
     s.resultView->verticalHeader()->setVisible(false);
     s.resultView->horizontalHeader()->setStretchLastSection(true);
-    s.resultView->setMaximumHeight(220);
-    centreLayout->addWidget(s.resultView);
+    resultLayout->addWidget(s.resultView, 1);
+    editorSplitter->addWidget(resultPane);
+    editorSplitter->setSizes({340, 260});
+    centreLayout->addWidget(editorSplitter, 1);
 
-    s.statusLabel = new QLabel(centre);
+    s.statusLabel = new QLabel("输入 SELECT 语句后按 Ctrl+Enter 运行", centre);
     s.statusLabel->setObjectName("statusLabel");
     s.statusLabel->setFont(theme().sans(theme().chromeFontSize));
     s.statusLabel->setStyleSheet("color: #6B7280;");
@@ -201,14 +223,14 @@ SqlWorkbenchView::SqlWorkbenchView(app::DocumentSession& session, QWidget* paren
     splitter->addWidget(centre);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
-    left->setMinimumWidth(220);
+    left->setMinimumWidth(230);
     left->setMaximumWidth(320);
 
     // ---- behaviour ----------------------------------------------------------
     // Running refreshes the schema first: the workbench always sees the
     // document as it is right now.
     connect(s.runButton, &QPushButton::clicked, this, [view] { runStatement(view); });
-    // Ctrl+Return / Ctrl+Enter inside the editor also run.
+    connect(s.sqlEditor, &CompletableTextEdit::executeRequested, this, [view] { runStatement(view); });
     connect(s.sqlEditor, &CompletableTextEdit::textChanged, this, [view] {
         SqlWorkbenchState& state = wb(view);
         if (state.loading) {
@@ -353,6 +375,7 @@ static void runStatement(SqlWorkbenchView* view)
         s.resultView->setColumnCount(0);
         s.resultSummary->clear();
         const QString label = QString::fromUtf8(sql::sqlErrorLabel(run.error.kind));
+        s.statusLabel->setStyleSheet("color: #C62828;");
         s.statusLabel->setText(QString("%1：%2").arg(label, QString::fromStdString(run.error.message)));
         return;
     }
@@ -375,6 +398,7 @@ static void runStatement(SqlWorkbenchView* view)
     }
     s.loading = false;
 
+    s.resultSummary->setText(QString("· %1 行 × %2 列").arg(run.output.rows.size()).arg(run.output.columns.size()));
     QString status = QString("%1 行 · 耗时 %2 ms").arg(run.output.rows.size()).arg(run.output.elapsedMs, 0, 'f', 1);
     if (run.output.truncated) {
         status += " · 结果已截断";
@@ -382,6 +406,7 @@ static void runStatement(SqlWorkbenchView* view)
     if (!run.output.warnings.empty()) {
         status += QString(" · %1").arg(QString::fromStdString(run.output.warnings.front()));
     }
+    s.statusLabel->setStyleSheet("color: #15803D;");
     s.statusLabel->setText(status);
 }
 

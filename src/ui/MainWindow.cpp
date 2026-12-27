@@ -60,7 +60,7 @@ namespace ousia::ui {
 
 namespace {
 
-constexpr int kInspectorWidth = 280;
+constexpr int kInspectorWidth = 304;
 constexpr int kMinWindowWidth = 980;
 constexpr int kMinWindowHeight = 600;
 
@@ -74,18 +74,20 @@ QString startDirectory(const app::DocumentSession& session)
 }
 
 // An icon drawn with a few strokes: the application ships no icon files.
+// Rendered at 2x resolution so strokes stay crisp on high-DPI displays.
 QIcon drawnIcon(const std::function<void(QPainter*, const QRectF&)>& strokes)
 {
     QPixmap pixmap(48, 48);
+    pixmap.setDevicePixelRatio(2.0);
     pixmap.fill(Qt::transparent);
     QPainter painter(&pixmap);
     painter.setRenderHint(QPainter::Antialiasing);
-    QPen pen(theme().handleGlyph, 3.2);
+    QPen pen(QColor("#374151"), 1.6);
     pen.setCapStyle(Qt::RoundCap);
     pen.setJoinStyle(Qt::RoundJoin);
     painter.setPen(pen);
     painter.setBrush(Qt::NoBrush);
-    strokes(&painter, QRectF(7, 7, 34, 34));
+    strokes(&painter, QRectF(3.5, 3.5, 17, 17));
     return QIcon(pixmap);
 }
 
@@ -93,7 +95,7 @@ QIcon objectIcon(const QString& kind)
 {
     if (kind == "table") {
         return drawnIcon([](QPainter* p, const QRectF& r) {
-            p->drawRoundedRect(r, 4, 4);
+            p->drawRoundedRect(r, 2.5, 2.5);
             p->drawLine(QPointF(r.left(), r.top() + r.height() / 3), QPointF(r.right(), r.top() + r.height() / 3));
             p->drawLine(QPointF(r.left() + r.width() / 3, r.top() + r.height() / 3), QPointF(r.left() + r.width() / 3, r.bottom()));
             p->drawLine(QPointF(r.left() + 2 * r.width() / 3, r.top() + r.height() / 3), QPointF(r.left() + 2 * r.width() / 3, r.bottom()));
@@ -117,51 +119,52 @@ QIcon objectIcon(const QString& kind)
         });
     }
     if (kind == "shape") {
-        return drawnIcon([](QPainter* p, const QRectF& r) { p->drawRoundedRect(r, 9, 9); });
+        return drawnIcon([](QPainter* p, const QRectF& r) { p->drawRoundedRect(r, 4.5, 4.5); });
     }
     if (kind == "media") {
         return drawnIcon([](QPainter* p, const QRectF& r) {
-            p->drawRoundedRect(r, 4, 4);
-            p->drawEllipse(QPointF(r.left() + r.width() * 0.3, r.top() + r.height() * 0.3), 3, 3);
-            p->drawPolyline(QPolygonF{QPointF(r.left() + 2, r.bottom() - 9), QPointF(r.center().x() - 3, r.top() + 11),
-                QPointF(r.center().x() + 6, r.bottom() - 8), QPointF(r.right() - 2, r.top() + 14)});
+            p->drawRoundedRect(r, 2.5, 2.5);
+            p->drawEllipse(QPointF(r.left() + r.width() * 0.3, r.top() + r.height() * 0.32), 1.6, 1.6);
+            p->drawPolyline(QPolygonF{QPointF(r.left() + 1.5, r.bottom() - 4.5), QPointF(r.center().x() - 1.5, r.top() + 6),
+                QPointF(r.center().x() + 2.5, r.bottom() - 4), QPointF(r.right() - 1.5, r.top() + 7)});
         });
     }
     if (kind == "functions") {
         QPixmap pixmap(48, 48);
+        pixmap.setDevicePixelRatio(2.0);
         pixmap.fill(Qt::transparent);
         QPainter painter(&pixmap);
         painter.setRenderHint(QPainter::Antialiasing);
-        QFont font = theme().sans(30, QFont::Medium);
+        QFont font = theme().sans(15.5, QFont::Medium);
         font.setItalic(true);
         painter.setFont(font);
-        painter.setPen(theme().handleGlyph);
-        painter.drawText(QRectF(0, 0, 48, 48), Qt::AlignCenter, "fx");
+        painter.setPen(QColor("#374151"));
+        painter.drawText(QRectF(0, 0, 24, 24), Qt::AlignCenter, "fx");
         return QIcon(pixmap);
     }
     // The column formula: a column of a table whose strip carries the fx badge.
     if (kind == "formula") {
         return drawnIcon([](QPainter* p, const QRectF& r) {
-            p->drawRoundedRect(r, 4, 4);
+            p->drawRoundedRect(r, 2.5, 2.5);
             p->drawLine(QPointF(r.left(), r.top() + r.height() / 3), QPointF(r.right(), r.top() + r.height() / 3));
             p->drawLine(QPointF(r.left() + r.width() / 3, r.top() + r.height() / 3), QPointF(r.left() + r.width() / 3, r.bottom()));
             p->drawLine(QPointF(r.left() + 2 * r.width() / 3, r.top() + r.height() / 3), QPointF(r.left() + 2 * r.width() / 3, r.bottom()));
             const double middle = r.left() + r.width() / 2;
-            p->drawLine(QPointF(middle - r.width() / 8, r.top() + r.height() / 6), QPointF(middle + r.width() / 8, r.top() + r.height() / 6));
-            p->drawLine(QPointF(middle - r.width() / 8, r.top() + r.height() / 4), QPointF(middle + r.width() / 8, r.top() + r.height() / 4));
+            p->drawLine(QPointF(middle - 2.0, r.top() + r.height() / 6 - 1.0), QPointF(middle + 2.0, r.top() + r.height() / 6 - 1.0));
+            p->drawLine(QPointF(middle - 2.0, r.top() + r.height() / 6 + 1.0), QPointF(middle + 2.0, r.top() + r.height() / 6 + 1.0));
         });
     }
     if (kind == "query") {
         return drawnIcon([](QPainter* p, const QRectF& r) {
-            p->drawEllipse(QPointF(r.center().x(), r.top() + 6), r.width() / 2, 6);
-            p->drawLine(QPointF(r.left(), r.top() + 6), QPointF(r.left(), r.bottom() - 6));
-            p->drawLine(QPointF(r.right(), r.top() + 6), QPointF(r.right(), r.bottom() - 6));
-            p->drawArc(QRectF(r.left(), r.bottom() - 18, r.width(), 12), 180 * 16, 180 * 16);
+            p->drawEllipse(QPointF(r.center().x(), r.top() + 3), r.width() / 2, 3);
+            p->drawLine(QPointF(r.left(), r.top() + 3), QPointF(r.left(), r.bottom() - 3));
+            p->drawLine(QPointF(r.right(), r.top() + 3), QPointF(r.right(), r.bottom() - 3));
+            p->drawArc(QRectF(r.left(), r.bottom() - 9, r.width(), 6), 180 * 16, 180 * 16);
         });
     }
     // The inspector: a window with a side panel.
     return drawnIcon([](QPainter* p, const QRectF& r) {
-        p->drawRoundedRect(r, 4, 4);
+        p->drawRoundedRect(r, 2.5, 2.5);
         p->drawLine(QPointF(r.left() + r.width() * 0.62, r.top()), QPointF(r.left() + r.width() * 0.62, r.bottom()));
     });
 }
@@ -174,7 +177,7 @@ QToolButton* toolButton(const QString& text, const QIcon& icon)
     button->setIconSize(QSize(22, 22));
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     button->setAutoRaise(true);
-    button->setFixedSize(68, 58);
+    button->setFixedSize(64, 52);
     return button;
 }
 
@@ -355,6 +358,7 @@ MainWindow::MainWindow(app::DocumentSession& session, QWidget* parent)
 {
     setMinimumSize(kMinWindowWidth, kMinWindowHeight);
     resize(1440, 900);
+    setStyleSheet(theme().appStyleSheet());
 
     splitter_ = new QSplitter(Qt::Horizontal, this);
     canvas_ = new CanvasArea(session_, splitter_);
@@ -364,6 +368,7 @@ MainWindow::MainWindow(app::DocumentSession& session, QWidget* parent)
     canvas_->addToolPage("SQL 查询", sqlWorkbench_);
 
     inspectorPane_ = new QWidget(splitter_);
+    inspectorPane_->setObjectName("inspectorPane");
     auto* inspectorLayout = new QVBoxLayout(inspectorPane_);
     inspectorLayout->setContentsMargins(0, 0, 0, 0);
     inspector_ = new InspectorView(session_, inspectorPane_);
@@ -373,9 +378,9 @@ MainWindow::MainWindow(app::DocumentSession& session, QWidget* parent)
     splitter_->setStretchFactor(0, 1);
     splitter_->setStretchFactor(1, 0);
     splitter_->setCollapsible(1, false);
-    inspectorPane_->setMinimumWidth(240);
+    inspectorPane_->setMinimumWidth(284);
     inspectorPane_->setMaximumWidth(440);
-    splitter_->setSizes({1100, kInspectorWidth});
+    splitter_->setSizes({1120, kInspectorWidth});
     setCentralWidget(splitter_);
 
     summary_ = new SummaryBar(session_, this);
@@ -825,7 +830,8 @@ void MainWindow::updateActions()
     actions_.value("insertColsRight")->setEnabled(axis);
     actions_.value("deleteRows")->setEnabled(axis);
     actions_.value("deleteCols")->setEnabled(axis);
-    const bool wholeRows = axis && selection.cells->col1 == 0 && selection.cells->col2 == table->colCount() - 1;
+    const bool wholeRows = axis && selection.cells->normalized().col1 == 0
+        && selection.cells->normalized().col2 == table->colCount() - 1;
     actions_.value("hideRows")->setEnabled(axis);
     actions_.value("hideCols")->setEnabled(axis);
     // Showing again needs something hidden: hidden rows leave the selection,
@@ -1026,8 +1032,9 @@ std::vector<core::CellKey> MainWindow::selectedKeys() const
     if (table == nullptr || !selection.cells.has_value()) {
         return keys;
     }
-    for (int row = selection.cells->row1; row <= selection.cells->row2; ++row) {
-        for (int col = selection.cells->col1; col <= selection.cells->col2; ++col) {
+    const CellRange range = selection.cells->normalized();
+    for (int row = range.row1; row <= range.row2; ++row) {
+        for (int col = range.col1; col <= range.col2; ++col) {
             keys.push_back(core::CellKey{table->id(), table->rowIdAt(row), table->colIdAt(col)});
         }
     }
@@ -1073,12 +1080,13 @@ void MainWindow::insertChart()
     if (selection.isCellSelection() && model.tableById(selection.activeTable) != nullptr) {
         // A chart made while cells are selected reads those cells.
         const core::Table& table = *model.tableById(selection.activeTable);
+        const CellRange range = selection.cells->normalized();
         core::ChartSource source;
         source.tableId = table.id();
-        source.startRowId = table.rowIdAt(selection.cells->row1);
-        source.startColId = table.colIdAt(selection.cells->col1);
-        source.endRowId = table.rowIdAt(selection.cells->row2);
-        source.endColId = table.colIdAt(selection.cells->col2);
+        source.startRowId = table.rowIdAt(range.row1);
+        source.startColId = table.colIdAt(range.col1);
+        source.endRowId = table.rowIdAt(range.row2);
+        source.endColId = table.colIdAt(range.col2);
         core::setChartSource(*chart, source);
         chart->title = table.name();
     }
@@ -1212,15 +1220,16 @@ void MainWindow::insertRows(bool above)
     }
     // Nothing goes in above the header row: rows asked for there appear right
     // below it.
-    const int first = std::max(core::Table::kHeaderRow + 1, above ? selection.cells->row1 : selection.cells->row2 + 1);
-    const int count = std::max(1, selection.cells->rowCount());
+    const CellRange range = selection.cells->normalized();
+    const int first = std::max(core::Table::kHeaderRow + 1, above ? range.row1 : range.row2 + 1);
+    const int count = std::max(1, range.rowCount());
     if (session_.execute(std::make_unique<app::InsertRowsCommand>(table->id(), first, count))) {
         SelectionState next = selection;
-        next.cells = CellRange{first, selection.cells->col1, first + count - 1, selection.cells->col2};
+        next.cells = CellRange{first, range.col1, first + count - 1, range.col2};
         next.anchorRow = first;
-        next.anchorCol = selection.cells->col1;
+        next.anchorCol = range.col1;
         next.currentRow = first;
-        next.currentCol = selection.cells->col1;
+        next.currentCol = range.col1;
         canvas_->setSelection(next);
     }
 }
@@ -1232,14 +1241,15 @@ void MainWindow::insertColumns(bool left)
     if (table == nullptr || !selection.cells.has_value()) {
         return;
     }
-    const int first = left ? selection.cells->col1 : selection.cells->col2 + 1;
-    const int count = std::max(1, selection.cells->colCount());
+    const CellRange range = selection.cells->normalized();
+    const int first = left ? range.col1 : range.col2 + 1;
+    const int count = std::max(1, range.colCount());
     if (session_.execute(std::make_unique<app::InsertColumnsCommand>(table->id(), first, count))) {
         SelectionState next = selection;
-        next.cells = CellRange{selection.cells->row1, first, selection.cells->row2, first + count - 1};
-        next.anchorRow = selection.cells->row1;
+        next.cells = CellRange{range.row1, first, range.row2, first + count - 1};
+        next.anchorRow = range.row1;
         next.anchorCol = first;
-        next.currentRow = selection.cells->row1;
+        next.currentRow = range.row1;
         next.currentCol = first;
         canvas_->setSelection(next);
     }
@@ -1252,8 +1262,9 @@ void MainWindow::deleteAxis(bool rows)
     if (table == nullptr || !selection.cells.has_value()) {
         return;
     }
-    int first = rows ? selection.cells->row1 : selection.cells->col1;
-    int count = rows ? selection.cells->rowCount() : selection.cells->colCount();
+    const CellRange range = selection.cells->normalized();
+    int first = rows ? range.row1 : range.col1;
+    int count = rows ? range.rowCount() : range.colCount();
     if (rows && first <= core::Table::kHeaderRow) {
         // The header row is never removed; the rest of the selection goes.
         count -= core::Table::kHeaderRow + 1 - first;
@@ -1272,7 +1283,7 @@ void MainWindow::deleteAxis(bool rows)
         const core::Table* now = session_.model().tableById(table->id());
         const int row = std::min(first, now->rowCount() - 1);
         const int col = std::min(first, now->colCount() - 1);
-        canvas_->focusCell(table->id(), rows ? row : selection.cells->row1, rows ? selection.cells->col1 : col);
+        canvas_->focusCell(table->id(), rows ? row : range.row1, rows ? range.col1 : col);
     }
 }
 
@@ -1814,9 +1825,11 @@ void MainWindow::restackObjects(const QString& how)
         order.insert(order.end(), rest.begin(), rest.end());
     } else if (how == QLatin1String("bringForward")) {
         // Each chosen object steps over the next one up that was not chosen.
-        for (std::size_t i = order.size() - 1; i > 0; --i) {
-            if (chosen(order[i - 1]) && !chosen(order[i])) {
-                std::swap(order[i - 1], order[i]);
+        if (!order.empty()) {
+            for (std::size_t i = order.size() - 1; i > 0; --i) {
+                if (chosen(order[i - 1]) && !chosen(order[i])) {
+                    std::swap(order[i - 1], order[i]);
+                }
             }
         }
     } else if (how == QLatin1String("sendBackward")) {

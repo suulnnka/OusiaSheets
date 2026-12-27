@@ -83,6 +83,7 @@ SummaryBar::SummaryBar(app::DocumentSession& session, QWidget* parent)
     // The figures: a click copies the value (PRD section 2.1.6).
     const auto addFigure = [&](const char* name, const QString& title) {
         QToolButton* button = flatButton(QString::fromLatin1(name), this);
+        button->setCursor(Qt::PointingHandCursor);
         button->setToolTip(title + "（点击拷贝）");
         addPermanentWidget(button);
         return button;
@@ -114,7 +115,8 @@ SummaryBar::SummaryBar(app::DocumentSession& session, QWidget* parent)
     zoomSlider_->setRange(0, kStepCount - 1);
     zoomSlider_->setValue(nearestZoomStep(100));
     zoomSlider_->setPageStep(1);
-    zoomSlider_->setFixedWidth(150);
+    zoomSlider_->setFixedWidth(136);
+    zoomSlider_->setCursor(Qt::PointingHandCursor);
     zoomSlider_->setToolTip("缩放（Ctrl++ / Ctrl+-）");
     addPermanentWidget(zoomSlider_);
     zoomLabel_ = flatButton("zoomLabel", this);

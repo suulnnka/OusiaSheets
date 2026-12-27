@@ -31,7 +31,7 @@ private:
     QRegularExpression blockCommentEnd_;
 };
 
-// The same for SQL: keywords, strings, numbers and -- comments.
+// The same for SQL: keywords, functions, strings, identifiers, numbers, -- and /* */ comments.
 class SqlHighlighter : public QSyntaxHighlighter {
     Q_OBJECT
 
@@ -48,6 +48,8 @@ private:
         bool bold = false;
     };
     QVector<Rule> rules_;
+    QRegularExpression blockCommentBegin_;
+    QRegularExpression blockCommentEnd_;
 };
 
 // A QPlainTextEdit with word completion: the SQL editor offers table and
@@ -64,6 +66,9 @@ public:
     // Inserts a schema name (a table or a column) at the caret, as the
     // schema tree's double click does.
     void insertSqlName(const QString& name);
+
+signals:
+    void executeRequested();
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;

@@ -22,11 +22,11 @@
 namespace ousia::ui {
 
 namespace {
-constexpr int kBarHeight = 28;
-constexpr int kPlusWidth = 30;
-constexpr int kTabMinWidth = 72;
-constexpr int kTabMaxWidth = 190;
-constexpr int kTabGap = 1;
+constexpr int kBarHeight = 32;
+constexpr int kPlusWidth = 34;
+constexpr int kTabMinWidth = 76;
+constexpr int kTabMaxWidth = 196;
+constexpr int kTabGap = 2;
 constexpr int kRenameEditorMinWidth = 90;
 } // namespace
 
@@ -56,6 +56,7 @@ public:
 
     std::vector<Entry> entries;
     int current = -1;
+    int hoverIndex = -1;
     int pressedIndex = -1;
     QPoint pressPos;
     int dragIndex = -1;
@@ -155,29 +156,69 @@ protected:
     void paintEvent(QPaintEvent* /*event*/) override
     {
         QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
         const Theme& t = theme();
-        painter.fillRect(rect(), t.chromeFill);
-        const QFontMetrics metrics(font());
+        painter.fillRect(rect(), QColor("#F4F5F7"));
+
+        // Bottom hairline across the full tab strip.
+        painter.setPen(QPen(QColor("#E2E5EB"), 1.0));
+        painter.drawLine(0, height() - 1, width(), height() - 1);
+
+        int sheetCount = 0;
+        for (const Entry& entry : entries) {
+            if (entry.sheetId != core::kInvalidId) {
+                ++sheetCount;
+            }
+        }
 
         for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
             const QRectF tab = tabRect(i);
             const Entry& entry = entries.at(static_cast<std::size_t>(i));
             const bool isCurrent = i == current;
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(isCurrent ? QColor(Qt::white) : QColor(Qt::transparent));
-            painter.drawRoundedRect(tab, 4.0, 4.0);
+            const bool isHovered = i == hoverIndex && !isCurrent;
+            const bool isTool = entry.sheetId == core::kInvalidId;
+
             if (isCurrent) {
-                painter.setPen(QPen(t.selectionStroke, 2.0));
-                painter.drawLine(QPointF(tab.left() + 2, tab.bottom() - 1), QPointF(tab.right() - 2, tab.bottom() - 1));
+                painter.setPen(QPen(QColor("#DCE0E7"), 1.0));
+                painter.setBrush(QColor("#FFFFFF"));
+                painter.drawRoundedRect(tab.adjusted(0.5, 1.5, -0.5, 0.5), 6.0, 6.0);
+                // Crisp blue bottom indicator on the active tab.
+                painter.setPen(QPen(t.selectionStroke, 2.0, Qt::SolidLine, Qt::RoundCap));
+                painter.drawLine(QPointF(tab.left() + 8.0, tab.bottom() - 0.5),
+                    QPointF(tab.right() - 8.0, tab.bottom() - 0.5));
+            } else if (isHovered) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor("#E8EBF0"));
+                painter.drawRoundedRect(tab.adjusted(0.5, 2.0, -0.5, -1.0), 6.0, 6.0);
             }
-            painter.setPen(isCurrent ? t.titleText : t.chromeText);
-            painter.setFont(font());
+
+            // Subtle divider between sheet tabs and tool page tabs.
+            if (isTool && i == sheetCount && sheetCount > 0) {
+                painter.setPen(QPen(QColor("#D5DAE1"), 1.0));
+                painter.drawLine(QPointF(tab.left() - 2.0, 8.0), QPointF(tab.left() - 2.0, height() - 8.0));
+            } else if (!isCurrent && !isHovered && i > 0 && i - 1 != current && i - 1 != hoverIndex) {
+                painter.setPen(QPen(QColor("#E0E3E9"), 1.0));
+                painter.drawLine(QPointF(tab.left() - 1.0, 9.0), QPointF(tab.left() - 1.0, height() - 9.0));
+            }
+
+            QFont tabFont = font();
+            tabFont.setWeight(isCurrent ? QFont::DemiBold : QFont::Normal);
+            painter.setFont(tabFont);
+            painter.setPen(isCurrent ? t.titleText : (isTool ? QColor("#5B6576") : t.chromeText));
             painter.drawText(tab, Qt::AlignCenter, entry.title);
         }
 
         if (dragIndex >= 0 && dropBoundary >= 0) {
             painter.setPen(QPen(t.dropIndicator, 2.0));
-            painter.drawLine(dropBoundary, 2, dropBoundary, kBarHeight - 2);
+            painter.drawLine(dropBoundary, 3, dropBoundary, kBarHeight - 3);
+        }
+    }
+
+    void leaveEvent(QEvent* /*event*/) override
+    {
+        if (hoverIndex != -1) {
+            hoverIndex = -1;
+            update();
         }
     }
 
@@ -198,6 +239,11 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override
     {
         if (pressedIndex < 0 || (event->buttons() & Qt::LeftButton) == 0) {
+            const int hovered = tabAt(event->pos());
+            if (hovered != hoverIndex) {
+                hoverIndex = hovered;
+                update();
+            }
             return;
         }
         // Only sheet tabs reorder.
@@ -316,13 +362,13 @@ SheetTabBar::SheetTabBar(app::DocumentSession& session, QStringList tools, QWidg
     plus->setText(QStringLiteral("+"));
     plus->setToolTip(tr("新建工作表"));
     plus->setFocusPolicy(Qt::NoFocus);
-    plus->setFixedSize(kPlusWidth, kBarHeight - 2);
+    plus->setFixedSize(kPlusWidth, kBarHeight);
     connect(plus, &QToolButton::clicked, this, &SheetTabBar::newSheetRequested);
 
     tabs_ = new Tabs(*this);
 
     auto* layout = new QHBoxLayout(this);
-    layout->setContentsMargins(0, 1, 0, 0);
+    layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     layout->addWidget(plus, 0, Qt::AlignTop);
     layout->addWidget(tabs_, 1);

@@ -16,7 +16,9 @@ endfunction()
 ousia_ui_library(ousia_ui_theme
     Theme.h
     Theme.cpp
-    Selection.h)
+    Selection.h
+    resources/ui_icons.qrc)
+set_target_properties(ousia_ui_theme PROPERTIES AUTORCC ON)
 target_link_libraries(ousia_ui_theme PUBLIC ousia::build_options Qt6::Widgets)
 
 # The table item: geometry, hit testing and painting of tables and query tables.

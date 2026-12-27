@@ -116,6 +116,7 @@ ConditionalRulesEditor::ConditionalRulesEditor(app::DocumentSession& session, QW
     ruleList_->setObjectName("conditionalRuleList");
     ruleList_->setFont(theme().sans(theme().chromeFontSize + 0.5));
     ruleList_->setMinimumHeight(58);
+    ruleList_->setMaximumHeight(96);
     layout->addWidget(ruleList_);
 
     auto* grid = new QVBoxLayout;
@@ -152,17 +153,23 @@ ConditionalRulesEditor::ConditionalRulesEditor(app::DocumentSession& session, QW
     valueRow->addWidget(value2Edit_);
     grid->addLayout(valueRow);
 
-    auto* styleRow = new QHBoxLayout;
-    styleRow->addWidget(fieldLabel("样式", this));
-    styleRow->addWidget(fieldLabel("背景色", this));
+    auto* bgRow = new QHBoxLayout;
+    bgRow->setSpacing(6);
+    bgRow->addWidget(fieldLabel("背景色", this));
+    bgRow->addStretch(1);
     bgColorButton_ = new ColorPickButton(this);
     bgColorButton_->setObjectName("ruleBgButton");
-    styleRow->addWidget(bgColorButton_, 1);
-    styleRow->addWidget(fieldLabel("文字色", this));
+    bgRow->addWidget(bgColorButton_);
+    grid->addLayout(bgRow);
+
+    auto* textRow = new QHBoxLayout;
+    textRow->setSpacing(6);
+    textRow->addWidget(fieldLabel("文字色", this));
+    textRow->addStretch(1);
     textColorButton_ = new ColorPickButton(this);
     textColorButton_->setObjectName("ruleTextButton");
-    styleRow->addWidget(textColorButton_, 1);
-    grid->addLayout(styleRow);
+    textRow->addWidget(textColorButton_);
+    grid->addLayout(textRow);
 
     auto* enabledRow = new QHBoxLayout;
     enabledRow->addWidget(fieldLabel("启用", this));

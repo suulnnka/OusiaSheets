@@ -13,17 +13,26 @@ namespace ousia::ui {
 // dark header bands and a blue selection.
 struct Theme {
     // ---- canvas -----------------------------------------------------------------------
-    QColor canvasBackground{"#F3F4F6"};
-    QColor canvasDot{"#D8DBE2"};
+    QColor canvasBackground{"#F2F3F5"};
+    QColor canvasDot{"#D4D8DF"};
     double canvasDotSpacing = 18.0;
     double canvasDotRadius = 1.0;
+
+    // ---- surfaces and chrome ----------------------------------------------------------
+    QColor surface{"#FFFFFF"};
+    QColor subtleSurface{"#F6F7F9"};
+    QColor hairline{"#E2E5EB"};
+    QColor accent{"#2F7CF6"};
+    QColor accentSoft{"#E8F1FE"};
+    QColor accentHover{"#1E6CE8"};
+    QColor mutedText{"#6B7280"};
 
     // ---- cards: tables, charts, text boxes, shapes and pictures -------------------------
     QColor cardFill{"#FFFFFF"};
     QColor cardBorder{"#E1E4EA"};
     double cardRadius = 10.0;
     // Soft shadow under a card: colour, blur and vertical offset.
-    QColor cardShadow{QColor(29, 36, 51, 20)};
+    QColor cardShadow{QColor(29, 36, 51, 18)};
     double cardShadowBlur = 18.0;
     double cardShadowOffset = 4.0;
 
@@ -89,6 +98,9 @@ struct Theme {
 
     // Chart series, in order.
     static const QVector<QColor>& chartPalette();
+
+    // Application-wide light QSS inspired by Apple Numbers.
+    QString appStyleSheet() const;
 };
 
 // The one theme of the process.

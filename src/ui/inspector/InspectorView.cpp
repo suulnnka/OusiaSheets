@@ -467,7 +467,7 @@ InspectorView::InspectorView(app::DocumentSession& session, QWidget* parent)
     panelPalette.setColor(QPalette::Window, theme().chromeFill);
     setPalette(panelPalette);
     setAutoFillBackground(true);
-    setMinimumWidth(280);
+    setMinimumWidth(284);
 
     auto* layout = new QVBoxLayout(view);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -537,12 +537,14 @@ static void buildFormatTab(InspectorView* view)
     InspectorState& s = st(view);
     s.formatTab = new QWidget(view);
     auto* layout = new QVBoxLayout(s.formatTab);
-    layout->setContentsMargins(8, 6, 8, 8);
-    layout->setSpacing(6);
+    layout->setContentsMargins(10, 10, 10, 10);
+    layout->setSpacing(10);
 
     s.subTabBar = new QWidget(s.formatTab);
+    s.subTabBar->setObjectName("subTabBar");
+    s.subTabBar->setAttribute(Qt::WA_StyledBackground, true);
     s.subTabLayout = new QHBoxLayout(s.subTabBar);
-    s.subTabLayout->setContentsMargins(0, 0, 0, 0);
+    s.subTabLayout->setContentsMargins(2, 2, 2, 2);
     s.subTabLayout->setSpacing(2);
     layout->addWidget(s.subTabBar);
 
@@ -584,6 +586,8 @@ static void setFormatPages(InspectorView* view, const std::vector<std::pair<QStr
     while (s.subTabLayout->count() > 0) {
         QLayoutItem* item = s.subTabLayout->takeAt(0);
         if (item->widget() != nullptr) {
+            item->widget()->hide();
+            item->widget()->setParent(nullptr);
             item->widget()->deleteLater();
         }
         delete item;
@@ -593,7 +597,8 @@ static void setFormatPages(InspectorView* view, const std::vector<std::pair<QStr
         button->setText(pages[i].first);
         button->setObjectName(pages[i].first);
         button->setCheckable(true);
-        button->setFont(theme().sans(theme().chromeFontSize + 0.5));
+        button->setMinimumWidth(0);
+        button->setFont(theme().sans(theme().chromeFontSize));
         button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         const int pageIndex = static_cast<int>(i);
         QObject::connect(button, &QToolButton::clicked, view, [view, pageIndex] {
@@ -650,6 +655,7 @@ static void rebuildFormatPages(InspectorView* view)
             auto* layout = new QVBoxLayout(s.emptyPage);
             auto* hint = new QLabel(QString::fromUtf8("在画布上选择表格、单元格或对象后，这里显示它的格式。"), s.emptyPage);
             hint->setObjectName("formatHintLabel");
+            hint->setStyleSheet("color: #6B7280; padding: 12px 4px;");
             hint->setWordWrap(true);
             hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
             layout->addWidget(hint);
@@ -854,6 +860,8 @@ static void buildColumnPage(InspectorView* view)
     s.columnFormulaText->setFixedHeight(74);
     layout->addWidget(s.columnFormulaText);
     auto* hint = new QLabel(QString::fromUtf8("列公式属于整列：对它的每个数据行各计算一次，数据行里不能再手动填值。"), content);
+    hint->setStyleSheet("color: #6B7280;");
+    hint->setFont(theme().sans(theme().chromeFontSize));
     hint->setWordWrap(true);
     layout->addWidget(hint);
 
@@ -1046,7 +1054,7 @@ static void buildCellPage(InspectorView* view)
 
     layout->addLayout(options);
     layout->addSpacing(8);
-    layout->addWidget(sectionHeading("条件高亮", content));
+    // ConditionalRulesEditor includes its own "条件高亮" section heading.
     s.conditionalEditor = new ConditionalRulesEditor(ses(view), content);
     layout->addWidget(s.conditionalEditor);
     layout->addStretch(1);
@@ -1211,7 +1219,10 @@ static void refreshCellPage(InspectorView* view)
         for (const std::string& option : options.popupOptions) {
             lines << QString::fromStdString(option);
         }
-        s.popupOptionsEdit->setPlainText(lines.join('\n'));
+        const QString joined = lines.join('\n');
+        if (s.popupOptionsEdit->toPlainText() != joined) {
+            s.popupOptionsEdit->setPlainText(joined);
+        }
     }
 }
 
@@ -1243,7 +1254,11 @@ static void buildTextPage(InspectorView* view)
     grid->addWidget(fieldLabel("字体", content), row, 0);
     s.fontFamilyCombo = new QComboBox(content);
     s.fontFamilyCombo->setObjectName("fontFamilyCombo");
+    s.fontFamilyCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    s.fontFamilyCombo->setMinimumContentsLength(8);
+    s.fontFamilyCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     s.fontFamilyCombo->addItems(QFontDatabase::families());
+    grid->setColumnStretch(1, 1);
     grid->addWidget(s.fontFamilyCombo, row++, 1);
     grid->addWidget(fieldLabel("字号", content), row, 0);
     s.fontSizeSpin = new QDoubleSpinBox(content);
@@ -1445,7 +1460,9 @@ static void refreshTextPage(InspectorView* view)
         style = composeStyle(model, *table, s.selection.currentRow, s.selection.currentCol);
     }
 
-    s.textBoxContent->setPlainText(boxText);
+    if (s.textBoxContent->toPlainText() != boxText) {
+        s.textBoxContent->setPlainText(boxText);
+    }
     if (!style.fontFamily.empty()) {
         int index = s.fontFamilyCombo->findText(QString::fromStdString(style.fontFamily));
         if (index < 0) {
@@ -1822,12 +1839,15 @@ static void buildChartPage(InspectorView* view)
     layout->addLayout(grid);
 
     auto* switches = new QGridLayout;
-    const auto chartSwitch = [view, content, &switches, &row](const QString& label, const char* name) {
-        switches->addWidget(fieldLabel(label, content), row, 0);
+    switches->setHorizontalSpacing(8);
+    switches->setVerticalSpacing(6);
+    int switchRow = 0;
+    const auto chartSwitch = [content, &switches, &switchRow](const QString& label, const char* name) {
+        switches->addWidget(fieldLabel(label, content), switchRow, 0);
         auto* toggle = new SwitchButton(content);
         toggle->setObjectName(name);
-        switches->addWidget(toggle, row, 1, Qt::AlignRight);
-        row++;
+        switches->addWidget(toggle, switchRow, 1, Qt::AlignRight);
+        switchRow++;
         return toggle;
     };
     s.chartLegendSwitch = chartSwitch("图例", "chartLegendSwitch");
@@ -1975,11 +1995,16 @@ static void buildShapePage(InspectorView* view)
     layout->addWidget(sectionHeading("样式", content));
     auto* grid = new QGridLayout;
     grid->setHorizontalSpacing(8);
-    grid->setVerticalSpacing(5);
+    grid->setVerticalSpacing(6);
+    grid->setColumnStretch(1, 1);
     int row = 0;
-    const auto shapeRow = [view, content, &grid, &row](const QString& label, QWidget* control) {
+    const auto shapeRow = [content, &grid, &row](const QString& label, QWidget* control) {
         grid->addWidget(fieldLabel(label, content), row, 0);
-        grid->addWidget(control, row, 1, control->metaObject()->inherits(&ColorPickButton::staticMetaObject) ? Qt::AlignRight : Qt::AlignLeft);
+        if (control->metaObject()->inherits(&ColorPickButton::staticMetaObject)) {
+            grid->addWidget(control, row, 1, Qt::AlignRight);
+        } else {
+            grid->addWidget(control, row, 1);
+        }
         row++;
     };
     s.shapeKindCombo = new QComboBox(content);
@@ -2065,7 +2090,10 @@ static void refreshShapePage(InspectorView* view)
             shape->strokeColor.empty() ? QColor() : QColor(QString::fromStdString(shape->strokeColor)));
         s.shapeWidthSpin->setValue(shape->strokeWidth);
         s.shapeRadiusSpin->setValue(shape->cornerRadius);
-        s.shapeTextEdit->setPlainText(QString::fromStdString(shape->text));
+        const QString caption = QString::fromStdString(shape->text);
+        if (s.shapeTextEdit->toPlainText() != caption) {
+            s.shapeTextEdit->setPlainText(caption);
+        }
     }
 }
 
@@ -2179,6 +2207,15 @@ static void buildQueryPages(InspectorView* view)
 
     s.queryCellPage = makeScroller(cellContent);
 
+    QObject::connect(s.queryColumnCombo, &QComboBox::currentIndexChanged, view, [view](int) {
+        InspectorState& state = st(view);
+        if (state.loading || state.executing) {
+            return;
+        }
+        state.loading = true;
+        refreshQueryPages(view);
+        state.loading = false;
+    });
     QObject::connect(s.queryFormatCombo, &QComboBox::currentIndexChanged, view, [view] { applyQueryColumnFormat(view); });
 }
 
@@ -2285,18 +2322,23 @@ static void buildOrganizeTab(InspectorView* view)
 {
     InspectorState& s = st(view);
     s.organizeTab = new QWidget(view);
-    auto* layout = new QVBoxLayout(s.organizeTab);
-    layout->setContentsMargins(8, 6, 8, 8);
-    layout->setSpacing(6);
+    auto* outerLayout = new QVBoxLayout(s.organizeTab);
+    outerLayout->setContentsMargins(0, 0, 0, 0);
+    outerLayout->setSpacing(0);
 
-    s.organizeHintLabel = new QLabel("选中一个表格，即可在这里排序、筛选其中的数据。", s.organizeTab);
+    auto* scrollContent = new QWidget(s.organizeTab);
+    auto* layout = new QVBoxLayout(scrollContent);
+    layout->setContentsMargins(10, 10, 10, 12);
+    layout->setSpacing(8);
+
+    s.organizeHintLabel = new QLabel("选中一个表格，即可在这里排序、筛选其中的数据。", scrollContent);
     s.organizeHintLabel->setObjectName("organizeHintLabel");
     s.organizeHintLabel->setFont(theme().sans(theme().chromeFontSize + 0.5));
-    s.organizeHintLabel->setStyleSheet("color: #6B7280;");
+    s.organizeHintLabel->setStyleSheet("color: #6B7280; padding: 12px 4px;");
     s.organizeHintLabel->setWordWrap(true);
     layout->addWidget(s.organizeHintLabel);
 
-    s.organizeBody = new QWidget(s.organizeTab);
+    s.organizeBody = new QWidget(scrollContent);
     auto* body = new QVBoxLayout(s.organizeBody);
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(8);
@@ -2306,13 +2348,17 @@ static void buildOrganizeTab(InspectorView* view)
     s.sortLevelsList = new QListWidget(s.organizeBody);
     s.sortLevelsList->setObjectName("sortLevelsList");
     s.sortLevelsList->setFont(theme().sans(theme().chromeFontSize + 0.5));
-    s.sortLevelsList->setMaximumHeight(72);
+    s.sortLevelsList->setMinimumHeight(56);
+    s.sortLevelsList->setMaximumHeight(92);
     body->addWidget(s.sortLevelsList);
 
     auto* sortEditor = new QHBoxLayout;
-    sortEditor->addWidget(fieldLabel("排序依据", s.organizeBody));
+    sortEditor->setSpacing(6);
+    sortEditor->addWidget(fieldLabel("依据", s.organizeBody));
     s.sortColumnCombo = new QComboBox(s.organizeBody);
     s.sortColumnCombo->setObjectName("sortColumnCombo");
+    s.sortColumnCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    s.sortColumnCombo->setMinimumContentsLength(5);
     sortEditor->addWidget(s.sortColumnCombo, 1);
     s.sortOrderCombo = new QComboBox(s.organizeBody);
     s.sortOrderCombo->setObjectName("sortOrderCombo");
@@ -2322,6 +2368,7 @@ static void buildOrganizeTab(InspectorView* view)
     body->addLayout(sortEditor);
 
     auto* sortButtons = new QHBoxLayout;
+    sortButtons->setSpacing(4);
     const auto sortMini = [view, &sortButtons](const char* name, const QString& text) {
         auto* button = miniButton(text, st(view).organizeBody);
         button->setObjectName(name);
@@ -2338,18 +2385,27 @@ static void buildOrganizeTab(InspectorView* view)
     sortButtons->addWidget(s.sortApplyButton);
     body->addLayout(sortButtons);
 
+    auto* sep1 = new QFrame(s.organizeBody);
+    sep1->setFrameShape(QFrame::HLine);
+    sep1->setStyleSheet("background: #E6E9EF; max-height: 1px; border: none;");
+    body->addWidget(sep1);
+
     // --- 筛选 ---
     body->addWidget(sectionHeading("筛选", s.organizeBody));
     s.filterRulesList = new QListWidget(s.organizeBody);
     s.filterRulesList->setObjectName("filterRulesList");
     s.filterRulesList->setFont(theme().sans(theme().chromeFontSize + 0.5));
-    s.filterRulesList->setMaximumHeight(72);
+    s.filterRulesList->setMinimumHeight(56);
+    s.filterRulesList->setMaximumHeight(96);
     body->addWidget(s.filterRulesList);
 
     auto* filterEditor = new QHBoxLayout;
+    filterEditor->setSpacing(6);
     filterEditor->addWidget(fieldLabel("列", s.organizeBody));
     s.filterColumnCombo = new QComboBox(s.organizeBody);
     s.filterColumnCombo->setObjectName("filterColumnCombo");
+    s.filterColumnCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    s.filterColumnCombo->setMinimumContentsLength(5);
     filterEditor->addWidget(s.filterColumnCombo, 1);
     s.filterOpCombo = new QComboBox(s.organizeBody);
     s.filterOpCombo->setObjectName("filterOpCombo");
@@ -2360,24 +2416,32 @@ static void buildOrganizeTab(InspectorView* view)
     body->addLayout(filterEditor);
 
     auto* filterValueRow = new QHBoxLayout;
+    filterValueRow->setSpacing(6);
     filterValueRow->addWidget(fieldLabel("值", s.organizeBody));
     s.filterValueEdit = new QLineEdit(s.organizeBody);
     s.filterValueEdit->setObjectName("filterValueEdit");
+    s.filterValueEdit->setPlaceholderText("匹配值");
     filterValueRow->addWidget(s.filterValueEdit, 1);
-    filterValueRow->addWidget(fieldLabel("满足", s.organizeBody));
+    body->addLayout(filterValueRow);
+
+    auto* filterOptionsRow = new QHBoxLayout;
+    filterOptionsRow->setSpacing(6);
+    filterOptionsRow->addWidget(fieldLabel("满足", s.organizeBody));
     s.filterLogicCombo = new QComboBox(s.organizeBody);
     s.filterLogicCombo->setObjectName("filterLogicCombo");
     s.filterLogicCombo->addItem("所有规则");
     s.filterLogicCombo->addItem("任一规则");
-    filterValueRow->addWidget(s.filterLogicCombo);
-    filterValueRow->addWidget(fieldLabel("启用", s.organizeBody));
+    filterOptionsRow->addWidget(s.filterLogicCombo, 1);
+    filterOptionsRow->addSpacing(6);
+    filterOptionsRow->addWidget(fieldLabel("启用", s.organizeBody));
     s.filterEnabledSwitch = new SwitchButton(s.organizeBody);
     s.filterEnabledSwitch->setObjectName("filterRuleEnabledSwitch");
     s.filterEnabledSwitch->setChecked(true);
-    filterValueRow->addWidget(s.filterEnabledSwitch);
-    body->addLayout(filterValueRow);
+    filterOptionsRow->addWidget(s.filterEnabledSwitch);
+    body->addLayout(filterOptionsRow);
 
     auto* filterButtons = new QHBoxLayout;
+    filterButtons->setSpacing(4);
     const auto filterMini = [view, &filterButtons](const char* name, const QString& text) {
         auto* button = miniButton(text, st(view).organizeBody);
         button->setObjectName(name);
@@ -2390,14 +2454,24 @@ static void buildOrganizeTab(InspectorView* view)
     s.filterApplyButton = new QPushButton("应用筛选", s.organizeBody);
     s.filterApplyButton->setObjectName("filterApplyButton");
     filterButtons->addWidget(s.filterApplyButton);
-    s.filterClearButton = new QPushButton("清除筛选", s.organizeBody);
+    s.filterClearButton = new QPushButton("清除", s.organizeBody);
     s.filterClearButton->setObjectName("filterClearButton");
     filterButtons->addWidget(s.filterClearButton);
     body->addLayout(filterButtons);
 
+    auto* sep2 = new QFrame(s.organizeBody);
+    sep2->setFrameShape(QFrame::HLine);
+    sep2->setStyleSheet("background: #E6E9EF; max-height: 1px; border: none;");
+    body->addWidget(sep2);
+
     // --- 条件高亮 (the shared editor) ---
     s.organizeConditionalEditor = new ConditionalRulesEditor(ses(view), s.organizeBody);
     body->addWidget(s.organizeConditionalEditor);
+
+    auto* sep3 = new QFrame(s.organizeBody);
+    sep3->setFrameShape(QFrame::HLine);
+    sep3->setStyleSheet("background: #E6E9EF; max-height: 1px; border: none;");
+    body->addWidget(sep3);
 
     // --- 分类分组 ---
     body->addWidget(sectionHeading("分类分组", s.organizeBody));
@@ -2408,6 +2482,7 @@ static void buildOrganizeTab(InspectorView* view)
     body->addStretch(1);
 
     layout->addWidget(s.organizeBody, 1);
+    outerLayout->addWidget(makeScroller(scrollContent));
 
     s.mainTabs->addTab(s.organizeTab, "整理");
 
@@ -2676,8 +2751,11 @@ static QString filterRuleListText(InspectorView* view, const core::Table& table,
     (void)view;
     static const char* opLabels[] = {"等于", "不等于", "大于", "小于", "包含", "为空"};
     const int op = static_cast<int>(rule["op"].toInt());
-    QString text =
-        QString("%1 %2").arg(QString::fromStdString(table.columnTitle(colPos)), QString::fromUtf8(opLabels[std::clamp(op, 0, 5)]));
+    QString columnName = QString::fromStdString(table.columnTitle(colPos));
+    if (columnName.isEmpty()) {
+        columnName = QString("列 %1").arg(QString::fromStdString(core::columnLabel(colPos)));
+    }
+    QString text = QString("%1 %2").arg(columnName, QString::fromUtf8(opLabels[std::clamp(op, 0, 5)]));
     if (op != 5) {
         text += " " + QString::fromStdString(rule["value"].toString());
     }
@@ -2747,13 +2825,18 @@ static void buildDocumentTab(InspectorView* view)
     InspectorState& s = st(view);
     s.docTab = new QWidget(view);
     s.docTabLayout = new QVBoxLayout(s.docTab);
-    s.docTabLayout->setContentsMargins(8, 6, 8, 8);
-    s.docTabLayout->setSpacing(8);
+    s.docTabLayout->setContentsMargins(10, 10, 10, 10);
+    s.docTabLayout->setSpacing(10);
 
     buildDocumentPage(view);
-    // documentPage joins here whenever the format tab does not show it.
+
+    auto* divider = new QFrame(s.docTab);
+    divider->setFrameShape(QFrame::HLine);
+    divider->setStyleSheet("background: #E6E9EF; max-height: 1px; border: none;");
+    s.docTabLayout->addWidget(divider);
 
     auto* entries = new QVBoxLayout; // one under the other: the sidebar is narrow
+    entries->setSpacing(6);
     s.scriptLibraryButton = new QPushButton("JS 函数库…", s.docTab);
     s.scriptLibraryButton->setObjectName("scriptLibraryButton");
     s.sqlWorkbenchButton = new QPushButton("SQL 查询…", s.docTab);
@@ -2761,7 +2844,6 @@ static void buildDocumentTab(InspectorView* view)
     entries->addWidget(s.scriptLibraryButton);
     entries->addWidget(s.sqlWorkbenchButton);
     s.docTabLayout->addLayout(entries);
-    s.docTabLayout->addStretch(1);
 
     QObject::connect(s.scriptLibraryButton, &QPushButton::clicked, view, [view] { emit view->scriptLibraryRequested(); });
     QObject::connect(s.sqlWorkbenchButton, &QPushButton::clicked, view, [view] { emit view->sqlWorkbenchRequested(); });
@@ -2775,20 +2857,26 @@ static void buildDocumentPage(InspectorView* view)
     auto* content = new QWidget(view);
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(2, 2, 2, 8);
-    layout->setSpacing(6);
+    layout->setSpacing(8);
 
     layout->addWidget(sectionHeading("文稿", content));
     auto* grid = new QGridLayout;
-    grid->setHorizontalSpacing(8);
-    grid->setVerticalSpacing(5);
+    grid->setHorizontalSpacing(10);
+    grid->setVerticalSpacing(8);
+    grid->setColumnStretch(1, 1);
     int row = 0;
-    const auto docRow = [view, content, &grid, &row](const QString& label, QWidget* control, bool right) {
+    const auto docRow = [content, &grid, &row](const QString& label, QWidget* control, bool right) {
         grid->addWidget(fieldLabel(label, content), row, 0);
-        grid->addWidget(control, row, 1, right ? Qt::AlignRight : Qt::AlignLeft);
+        if (right) {
+            grid->addWidget(control, row, 1, Qt::AlignRight);
+        } else {
+            grid->addWidget(control, row, 1);
+        }
         row++;
     };
     s.docTitleEdit = new QLineEdit(content);
     s.docTitleEdit->setObjectName("docTitleEdit");
+    s.docTitleEdit->setPlaceholderText("未命名文稿");
     docRow("标题", s.docTitleEdit, false);
     s.localeCombo = new QComboBox(content);
     s.localeCombo->setObjectName("localeCombo");
@@ -2804,12 +2892,16 @@ static void buildDocumentPage(InspectorView* view)
     docRow("默认货币", s.docCurrencyCombo, false);
     s.docFontCombo = new QComboBox(content);
     s.docFontCombo->setObjectName("docFontCombo");
+    s.docFontCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    s.docFontCombo->setMinimumContentsLength(8);
+    s.docFontCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     s.docFontCombo->addItems(QFontDatabase::families());
     docRow("默认字体", s.docFontCombo, false);
     s.docFontSizeSpin = new QDoubleSpinBox(content);
     s.docFontSizeSpin->setObjectName("docFontSizeSpin");
     s.docFontSizeSpin->setRange(1.0, 100.0);
     s.docFontSizeSpin->setDecimals(1);
+    s.docFontSizeSpin->setSuffix(" pt");
     docRow("字号", s.docFontSizeSpin, false);
     s.autoRecalcSwitch = new SwitchButton(content);
     s.autoRecalcSwitch->setObjectName("autoRecalcSwitch");
@@ -2818,17 +2910,19 @@ static void buildDocumentPage(InspectorView* view)
     s.jsTimeoutSpin->setObjectName("jsTimeoutSpin");
     s.jsTimeoutSpin->setRange(100, 600000);
     s.jsTimeoutSpin->setSingleStep(100);
-    docRow("JS 超时（毫秒）", s.jsTimeoutSpin, false);
+    s.jsTimeoutSpin->setSuffix(" ms");
+    docRow("JS 超时", s.jsTimeoutSpin, false);
     s.sqlTimeoutSpin = new QSpinBox(content);
     s.sqlTimeoutSpin->setObjectName("sqlTimeoutSpin");
     s.sqlTimeoutSpin->setRange(100, 600000);
     s.sqlTimeoutSpin->setSingleStep(100);
-    docRow("SQL 超时（毫秒）", s.sqlTimeoutSpin, false);
+    s.sqlTimeoutSpin->setSuffix(" ms");
+    docRow("SQL 超时", s.sqlTimeoutSpin, false);
     layout->addLayout(grid);
     layout->addStretch(1);
 
     s.documentPage = makeScroller(content);
-    s.docTabLayout->addWidget(s.documentPage);
+    s.docTabLayout->addWidget(s.documentPage, 1);
 
     QObject::connect(s.docTitleEdit, &QLineEdit::editingFinished, view, [view] {
         InspectorState& state = st(view);

@@ -26,13 +26,13 @@ void paintCardShadow(QPainter* painter, const QPainterPath& card)
     const Theme& t = theme();
     painter->save();
     painter->setBrush(Qt::NoBrush);
-    for (int i = 1; i <= 4; ++i) {
+    for (int i = 1; i <= 5; ++i) {
         QColor color = t.cardShadow;
-        color.setAlphaF(t.cardShadow.alphaF() * (1.0 - 0.22 * static_cast<double>(i - 1)));
-        QPen pen(color, static_cast<double>(i) * 2.0);
+        color.setAlphaF(t.cardShadow.alphaF() * (1.0 - 0.19 * static_cast<double>(i - 1)));
+        QPen pen(color, static_cast<double>(i) * 2.2);
         pen.setJoinStyle(Qt::RoundJoin);
         painter->setPen(pen);
-        painter->drawPath(card.translated(0.0, t.cardShadowOffset));
+        painter->drawPath(card.translated(0.0, t.cardShadowOffset * 0.7));
     }
     painter->restore();
 }

@@ -332,7 +332,10 @@ void CanvasArea::addToolPage(const QString& title, QWidget* page)
     const core::EntityId sheet = impl_->sheetId;
     const int tool = impl_->toolIndex;
     const int previousIndex = impl_->pages->currentIndex();
-    delete impl_->tabs;
+    if (impl_->tabs != nullptr) {
+        delete impl_->tabs;
+        impl_->tabs = nullptr;
+    }
     impl_->tabs = impl_->makeTabBar();
     static_cast<QVBoxLayout*>(this->layout())->insertWidget(0, impl_->tabs);
     impl_->tabs->setCurrentSheet(sheet);

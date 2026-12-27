@@ -1461,7 +1461,7 @@ void TableGraphicsItem::CellPainter::paintControl(int r, int c, const QRectF& re
         QRectF track = sliderTrackRect(rect);
         QPainterPath trackPath;
         trackPath.addRoundedRect(track, kSliderTrackHeight / 2.0, kSliderTrackHeight / 2.0);
-        p_.fillPath(trackPath, QColor("#D9DEE7"));
+        p_.fillPath(trackPath, QColor("#E2E6ED"));
         const double span = std::max(1e-9, params.max - params.min);
         const double fraction = std::clamp((number - params.min) / span, 0.0, 1.0);
         if (fraction > 0.0) {
@@ -1471,6 +1471,9 @@ void TableGraphicsItem::CellPainter::paintControl(int r, int c, const QRectF& re
             p_.fillPath(filledPath, t.selectionStroke);
         }
         const QPointF knob(track.left() + track.width() * fraction, track.center().y());
+        p_.setPen(Qt::NoPen);
+        p_.setBrush(QColor(0, 0, 0, 26));
+        p_.drawEllipse(knob + QPointF(0.0, 0.9), kSliderKnobRadius, kSliderKnobRadius);
         p_.setPen(QPen(t.selectionStroke, 1.5));
         p_.setBrush(QColor(Qt::white));
         p_.drawEllipse(knob, kSliderKnobRadius, kSliderKnobRadius);
@@ -1915,7 +1918,7 @@ QFont TableGraphicsItem::CellPainter::cellFont(const core::CellStyle& style, boo
     const Theme& t = appTheme();
     QFont font(style.fontFamily.empty() ? t.sansFamily() : QString::fromStdString(style.fontFamily));
     font.setPointSizeF(style.fontSize > 0.0 ? style.fontSize : t.cellFontSize);
-    font.setBold(style.bold || headerBand);
+    font.setWeight(style.bold || headerBand ? QFont::DemiBold : QFont::Normal);
     font.setItalic(style.italic);
     font.setUnderline(style.underline);
     font.setStrikeOut(style.strike);

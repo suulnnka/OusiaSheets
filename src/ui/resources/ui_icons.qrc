@@ -1,0 +1,10 @@
+<RCC>
+  <qresource prefix="/ousia/ui">
+    <file>combo-down.png</file>
+    <file>combo-down-disabled.png</file>
+    <file>spin-up.png</file>
+    <file>spin-up-disabled.png</file>
+    <file>spin-down.png</file>
+    <file>spin-down-disabled.png</file>
+  </qresource>
+</RCC>

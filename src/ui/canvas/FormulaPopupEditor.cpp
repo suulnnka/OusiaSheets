@@ -8,7 +8,6 @@
 
 #include <QCursor>
 #include <QEvent>
-#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QKeyEvent>
@@ -17,6 +16,8 @@
 #include <QPainter>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStyle>
+#include <QStyleOption>
 #include <QSyntaxHighlighter>
 #include <QTextBlock>
 #include <QTextCharFormat>
@@ -35,9 +36,9 @@ namespace {
 
 // How long after the last keystroke the preview is computed.
 constexpr int kPreviewDelayMs = 160;
-constexpr int kMinWidth = 520;
-constexpr int kPanelHeight = 176;
-constexpr int kExpandedHeight = 340;
+constexpr int kMinWidth = 480;
+constexpr int kPanelHeight = 114;
+constexpr int kExpandedHeight = 310;
 constexpr int kCompletionRows = 12;
 constexpr int kCompletionRowHeight = 28;
 // The menu arrow at the right of a pill is this wide.
@@ -357,25 +358,27 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
     setVisible(false);
     setAttribute(Qt::WA_StyledBackground, true);
     setStyleSheet(
-        "FormulaPopupEditor { background: #FFFFFF; border: 1px solid #D5DAE1; border-radius: 10px; }"
+        "#formulaEditor { background: #FFFFFF; border: 1px solid #C5CCD8; border-radius: 10px; }"
         "#formulaHeader { background: #F7F8FA; border-bottom: 1px solid #E6E9EF;"
-        " border-top-left-radius: 10px; border-top-right-radius: 10px; }"
-        "#formulaMark { color: #2F7CF6; background: #E4ECFB; border-radius: 9px; padding: 1px 8px; font-style: italic; }"
+        " border-top-left-radius: 9px; border-top-right-radius: 9px; }"
+        "#formulaMark { color: #2F7CF6; background: #E8F1FE; border-radius: 9px; padding: 1px 8px;"
+        " font-style: italic; font-weight: 600; }"
         "#formulaTitle { color: #1D2433; }"
         "#formulaCode { background: #FFFFFF; border: none; }"
-        "#formulaStatus { color: #6B7280; border-top: 1px solid #EFF1F4; padding: 3px 10px; }"
-        "#formulaAccept { background: #34C759; color: #FFFFFF; border: none; border-radius: 10px; width: 20px; height: 20px;"
-        " font-weight: bold; }"
-        "#formulaCancel { background: #FF3B30; color: #FFFFFF; border: none; border-radius: 10px; width: 20px; height: 20px;"
-        " font-weight: bold; }"
-        "#formulaClear, #formulaToggle { color: #6B7280; background: transparent; border: none; padding: 0 6px; }"
-        "#formulaClear:hover, #formulaToggle:hover { color: #2F7CF6; }"
-        "#formulaClear:disabled { color: #C4C9D2; }");
-    auto* shadow = new QGraphicsDropShadowEffect(this);
-    shadow->setBlurRadius(static_cast<int>(theme().cardShadowBlur));
-    shadow->setOffset(0, static_cast<int>(theme().cardShadowOffset));
-    shadow->setColor(theme().cardShadow);
-    setGraphicsEffect(shadow);
+        "#formulaStatus { background: #FAFBFD; color: #6B7280; border-top: 1px solid #EBEEF3;"
+        " border-bottom-left-radius: 9px; border-bottom-right-radius: 9px; padding: 4px 12px; }"
+        "#formulaStatus[state=\"ok\"] { color: #1D2433; }"
+        "#formulaStatus[state=\"error\"] { background: #FEF2F2; color: #C62828; border-top: 1px solid #F8D3D3; }"
+        "#formulaAccept { background: #34C759; color: #FFFFFF; border: none; border-radius: 10px;"
+        " width: 20px; height: 20px; font-weight: bold; }"
+        "#formulaAccept:hover { background: #2BB84E; }"
+        "#formulaCancel { background: #FF3B30; color: #FFFFFF; border: none; border-radius: 10px;"
+        " width: 20px; height: 20px; font-weight: bold; }"
+        "#formulaCancel:hover { background: #E83025; }"
+        "#formulaClear, #formulaToggle { color: #6B7280; background: transparent; border: none;"
+        " padding: 2px 6px; border-radius: 4px; }"
+        "#formulaClear:hover, #formulaToggle:hover { color: #2F7CF6; background: #EDF2FA; }"
+        "#formulaClear:disabled { color: #C4C9D2; background: transparent; }");
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(1, 1, 1, 1);
@@ -385,7 +388,7 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
     // "清除公式", the expand/collapse button, ✕ and ✓.
     header_ = new QWidget(this);
     header_->setObjectName("formulaHeader");
-    header_->setFixedHeight(30);
+    header_->setFixedHeight(32);
     header_->installEventFilter(this);
     auto* headerLayout = new QHBoxLayout(header_);
     headerLayout->setContentsMargins(10, 0, 8, 0);
@@ -421,18 +424,20 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
     layout->addWidget(header_);
 
     auto* codeRow = new QHBoxLayout;
-    codeRow->setContentsMargins(14, 8, 8, 4);
+    codeRow->setContentsMargins(14, 10, 10, 6);
     codeRow->setSpacing(8);
     equals_ = new QLabel("=", this);
     equals_->setObjectName("formulaEquals");
-    equals_->setStyleSheet("color: #1D2433;");
+    equals_->setStyleSheet("color: #6B7280; font-weight: 600;");
     codeRow->addWidget(equals_, 0, Qt::AlignTop);
     code_ = new CodeEdit(this, this);
     codeRow->addWidget(code_, 1);
-    layout->addLayout(codeRow);
+    layout->addLayout(codeRow, 1);
 
     status_ = new QLabel(this);
     status_->setObjectName("formulaStatus");
+    status_->setProperty("state", "idle");
+    status_->setMinimumHeight(26);
     layout->addWidget(status_);
 
     // The completion list never takes the focus from the code area.
@@ -446,9 +451,9 @@ FormulaPopupEditor::FormulaPopupEditor(app::DocumentSession& session, QWidget* p
     completion_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     completion_->setStyleSheet(
         "#formulaCompletion { background: #FFFFFF; border: 1px solid #D5DAE1; border-radius: 8px; padding: 4px;"
-        " color: #1D2433; }"
-        "#formulaCompletion::item { padding: 3px 10px; border-radius: 5px; height: 22px; }"
-        "#formulaCompletion::item:selected { background: #DCEBFF; color: #1D2433; }");
+        " color: #1D2433; outline: none; }"
+        "#formulaCompletion::item { padding: 4px 10px; border-radius: 5px; height: 22px; }"
+        "#formulaCompletion::item:selected { background: #E8F1FE; color: #1D5BD6; }");
     completion_->hide();
     connect(completion_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         applyCompletion(completion_->row(item));
@@ -627,11 +632,12 @@ std::optional<int> FormulaPopupEditor::activeReference() const
 void FormulaPopupEditor::setZoom(double zoom)
 {
     zoom_ = zoom;
-    const double factor = std::max(0.5, zoom);
+    // Keep the floating editor crisp and readable even when the canvas is zoomed out.
+    const double factor = std::clamp(zoom, 0.95, 1.3);
     code_->setFont(theme().monospace(theme().baseFontSize * factor));
     equals_->setFont(theme().monospace(theme().baseFontSize * factor));
-    status_->setFont(theme().sans(theme().chromeFontSize * factor));
-    title_->setFont(theme().sans(theme().chromeFontSize * factor, QFont::DemiBold));
+    status_->setFont(theme().sans(theme().chromeFontSize));
+    title_->setFont(theme().sans(theme().chromeFontSize + 0.5, QFont::DemiBold));
     code_->document()->setDefaultFont(code_->font());
 }
 
@@ -799,27 +805,35 @@ QString FormulaPopupEditor::columnTitleLabel() const
 
 void FormulaPopupEditor::updatePreview()
 {
+    const auto setStatusState = [this](const char* state) {
+        if (status_->property("state").toByteArray() != state) {
+            status_->setProperty("state", state);
+            status_->style()->unpolish(status_);
+            status_->style()->polish(status_);
+            status_->update();
+        }
+    };
     const QString text = source();
     if (text.trimmed().isEmpty()) {
-        status_->setStyleSheet("color: #6B7280;");
+        setStatusState("idle");
         status_->setText(QString::fromUtf8(
             "输入列公式，例如 (余额$1 ?? 0) + 收入 - 支出；点击本表列头引用该列在当前行的值，点击单元格或框选区域插入绝对引用"));
         return;
     }
     recompile();
     if (!compiled_.ok) {
-        status_->setStyleSheet("color: #C62828;");
+        setStatusState("error");
         status_->setText(QString::fromUtf8("错误: ") + QString::fromStdString(compiled_.error));
         return;
     }
     std::string error;
     const auto value = session_.formulas().preview(where_, text.toStdString(), &error);
     if (!value.has_value()) {
-        status_->setStyleSheet("color: #C62828;");
+        setStatusState("error");
         status_->setText(QString::fromUtf8("错误: ") + QString::fromStdString(error));
         return;
     }
-    status_->setStyleSheet("color: #1D2433;");
+    setStatusState("ok");
 
     // "第 3 行预览: 余额$1 = 1200 -> 结果 = 1600": what the row offsets read
     // for this data row, then what the formula computes.
@@ -1043,6 +1057,14 @@ bool FormulaPopupEditor::eventFilter(QObject* watched, QEvent* event)
         }
     }
     return QWidget::eventFilter(watched, event);
+}
+
+void FormulaPopupEditor::paintEvent(QPaintEvent* /*event*/)
+{
+    QStyleOption option;
+    option.initFrom(this);
+    QPainter painter(this);
+    style()->drawPrimitive(QStyle::PE_Widget, &option, &painter, this);
 }
 
 } // namespace ousia::ui
